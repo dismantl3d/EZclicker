@@ -188,8 +188,6 @@ namespace ARKworks
             Native.timeEndPeriod(1);
         }
 
-        static int moveDir = 1;
-
         static void SendClicks(int n, double slack)
         {
             int btn = ButtonIndex == 1 ? 2 : (ButtonIndex == 2 ? 3 : 1);
@@ -198,8 +196,7 @@ namespace ARKworks
             if (n > 1) holdMs = 1;
             for (int i = 0; i < n; i++)
             {
-                moveDir = -moveDir;
-                Native.SendMoveDown(btn, moveDir);
+                Native.SendMouse(btn, true);
                 if (holdMs > 0) Thread.Sleep(holdMs);
                 Native.SendMouse(btn, false);
             }
