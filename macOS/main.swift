@@ -1,8 +1,6 @@
 import Cocoa
 import ApplicationServices
 
-
-
 struct Hotkey {
     var keyCode: Int
     var mouse: Int
@@ -22,6 +20,15 @@ struct Hotkey {
         }
         return s
     }
+
+    func serialize() -> String { return "\(keyCode),\(mouse),\(mods)" }
+
+    static func parse(_ s: String) -> Hotkey? {
+        let p = s.split(separator: ",").compactMap { Int($0) }
+        if p.count != 3 { return nil }
+        if p[0] < 0 && p[1] == 0 { return nil }
+        return Hotkey(keyCode: p[0], mouse: p[1], mods: p[2])
+    }
 }
 
 let keyNames: [Int: String] = [
@@ -29,7 +36,9 @@ let keyNames: [Int: String] = [
     13: "W", 14: "E", 15: "R", 16: "Y", 17: "T", 18: "1", 19: "2", 20: "3", 21: "4", 22: "6", 23: "5",
     24: "=", 25: "9", 26: "7", 27: "-", 28: "8", 29: "0", 30: "]", 31: "O", 32: "U", 33: "[", 34: "I",
     35: "P", 36: "Return", 37: "L", 38: "J", 39: "'", 40: "K", 41: ";", 42: "\\", 43: ",", 44: "/",
-    45: "N", 46: "M", 47: ".", 48: "Tab", 49: "Space", 50: "`", 51: "Delete",
+    45: "N", 46: "M", 47: ".", 48: "Tab", 49: "Space", 50: "`", 51: "Delete", 53: "Esc",
+    54: "Right Cmd", 55: "Cmd", 56: "Shift", 57: "Caps Lock", 58: "Option", 59: "Control",
+    60: "Right Shift", 61: "Right Option", 62: "Right Control",
     96: "F5", 97: "F6", 98: "F7", 99: "F3", 100: "F8", 101: "F9", 103: "F11", 109: "F10", 111: "F12",
     118: "F4", 120: "F2", 122: "F1", 123: "Left", 124: "Right", 125: "Down", 126: "Up",
 ]
@@ -45,41 +54,212 @@ func modsFrom(_ f: CGEventFlags) -> Int {
     return m
 }
 
+func modifierFlag(_ code: Int) -> CGEventFlags? {
+    switch code {
+    case 54, 55: return .maskCommand
+    case 56, 60: return .maskShift
+    case 58, 61: return .maskAlternate
+    case 59, 62: return .maskControl
+    case 57: return .maskAlphaShift
+    default: return nil
+    }
+}
+
+func nowSec() -> Double { return Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0 }
+
+func cursorLocation() -> CGPoint { return CGEvent(source: nil)?.location ?? .zero }
+
+struct MacroEvent {
+    var t: Int
+    var kind: Int
+    var code: Int
+    var x: Double
+    var y: Double
+}
+
+final class Macro {
+    var id = UUID().uuidString
+    var name = "Macro"
+    var key: Hotkey?
+    var repeatCount = 1
+    var speedPct = 100
+    var usePos = true
+    var events: [MacroEvent] = []
+
+    func clone() -> Macro {
+        let m = Macro()
+        m.id = id; m.name = name; m.key = key; m.repeatCount = repeatCount
+        m.speedPct = speedPct; m.usePos = usePos; m.events = events
+        return m
+    }
+}
+
+struct ActionRow {
+    var time: String
+    var text: String
+    var indices: [Int]
+}
+
+func describeEvents(_ ev: [MacroEvent]) -> [ActionRow] {
+    var rows: [ActionRow] = []
+    var used = [Bool](repeating: false, count: ev.count)
+
+    func inputName(_ e: MacroEvent) -> String {
+        if e.kind < 2 { return keyName(e.code) }
+        switch e.code {
+        case 1: return "Left Click"
+        case 2: return "Right Click"
+        case 3: return "Middle Click"
+        case 4: return "Mouse 4"
+        default: return "Mouse 5"
+        }
+    }
+    func dur(_ ms: Int) -> String {
+        if ms < 1000 { return "\(ms) ms" }
+        return String(format: "%.2f s", Double(ms) / 1000.0)
+    }
+    func row(_ t: Int, _ text: String, _ idx: [Int]) -> ActionRow {
+        return ActionRow(time: String(format: "%.2fs", Double(t) / 1000.0), text: text, indices: idx)
+    }
+
+    for i in 0..<ev.count {
+        if used[i] { continue }
+        used[i] = true
+        let e = ev[i]
+        let isDown = (e.kind == 0 || e.kind == 2)
+        if !isDown {
+            rows.append(row(e.t, "Release " + inputName(e), [i]))
+            continue
+        }
+        let upKind = e.kind + 1
+        var j = -1
+        var k = i + 1
+        while k < ev.count {
+            if !used[k] && ev[k].kind == upKind && ev[k].code == e.code { j = k; break }
+            k += 1
+        }
+        if j < 0 {
+            rows.append(row(e.t, "Press down " + inputName(e), [i]))
+            continue
+        }
+        used[j] = true
+        let d = ev[j].t - e.t
+        let isHold = d >= 300
+        var text: String
+        if e.kind == 0 {
+            text = isHold ? "Hold " + inputName(e) + " for " + dur(d) : "Press " + inputName(e)
+        } else {
+            text = (isHold ? "Hold " + inputName(e) + " for " + dur(d) : inputName(e)) + " at (\(Int(e.x)), \(Int(e.y)))"
+        }
+        rows.append(row(e.t, text, [i, j]))
+    }
+    return rows
+}
+
+enum Input {
+    static let src = CGEventSource(stateID: .hidSystemState)
+
+    static func key(_ code: Int, _ down: Bool, flags: CGEventFlags) {
+        guard let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code), keyDown: down) else { return }
+        if modifierFlag(code) != nil { e.type = .flagsChanged }
+        e.flags = flags
+        e.setIntegerValueField(.eventSourceUserData, value: Core.marker)
+        e.post(tap: .cghidEventTap)
+    }
+
+    static func mouse(_ btn: Int, _ down: Bool, at loc: CGPoint) {
+        let type: CGEventType
+        let button: CGMouseButton
+        switch btn {
+        case 1: type = down ? .leftMouseDown : .leftMouseUp; button = .left
+        case 2: type = down ? .rightMouseDown : .rightMouseUp; button = .right
+        default:
+            type = down ? .otherMouseDown : .otherMouseUp
+            button = CGMouseButton(rawValue: UInt32(btn - 1)) ?? .center
+        }
+        guard let e = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: loc, mouseButton: button) else { return }
+        e.setIntegerValueField(.mouseEventClickState, value: 1)
+        e.setIntegerValueField(.mouseEventButtonNumber, value: Int64(btn - 1))
+        e.setIntegerValueField(.eventSourceUserData, value: Core.marker)
+        e.post(tap: .cghidEventTap)
+    }
+}
+
+struct Binding {
+    var id: String
+    var key: Hotkey
+}
 
 final class Core {
     static let shared = Core()
     static let marker: Int64 = 0xEA51C11C
 
-    var bound: Hotkey?
-    var capturing = false
+    var bindings: [Binding] = []
+    var captureMode = 0
     var masterOn = true
-    var clicking = false
-    var cps = 10
-    var delayMs = 0
-    var buttonIndex = 0
-    var overWindow = false
+    var recording = false
+    var mainFocused = false
     var tap: CFMachPort?
 
     var onCaptured: ((Hotkey) -> Void)?
     var onCancelled: (() -> Void)?
-    var onToggle: (() -> Void)?
+    var onHotkey: ((String) -> Void)?
     var onEmergency: (() -> Void)?
+    var onRecordStop: (() -> Void)?
 
     private var keySwallowed = Set<Int>()
     private var mouseSwallowed = Set<Int>()
     private var lastEsc: TimeInterval = 0
+    private var recEvents: [MacroEvent] = []
+    private var recStart: Double = 0
 
     private let rectLock = NSLock()
     private var windowRect = CGRect.null
     func setWindowRect(_ r: CGRect) { rectLock.lock(); windowRect = r; rectLock.unlock() }
-    private func getWindowRect() -> CGRect { rectLock.lock(); defer { rectLock.unlock() }; return windowRect }
+    func cursorOverWindow() -> Bool {
+        rectLock.lock(); let r = windowRect; rectLock.unlock()
+        if r.isNull { return false }
+        return r.contains(cursorLocation())
+    }
 
+    func beginRecording() {
+        recEvents = []
+        recStart = nowSec()
+        recording = true
+    }
+
+    func endRecording() -> [MacroEvent] {
+        recording = false
+        var result = recEvents
+        recEvents = []
+        while let last = result.last, last.kind < 2, last.code == 53 { result.removeLast() }
+        if let first = result.first?.t {
+            for i in 0..<result.count { result[i].t -= first }
+        }
+        return result
+    }
+
+    private func recordKey(_ code: Int, _ down: Bool) {
+        if mainFocused { return }
+        let t = Int((nowSec() - recStart) * 1000)
+        recEvents.append(MacroEvent(t: t, kind: down ? 0 : 1, code: code, x: 0, y: 0))
+    }
+
+    private func recordMouse(_ btn: Int, _ down: Bool, _ loc: CGPoint) {
+        rectLock.lock(); let r = windowRect; rectLock.unlock()
+        if !r.isNull && r.contains(loc) { return }
+        let t = Int((nowSec() - recStart) * 1000)
+        recEvents.append(MacroEvent(t: t, kind: down ? 2 : 3, code: btn, x: Double(loc.x), y: Double(loc.y)))
+    }
+
+    private func maskBit(_ t: CGEventType) -> CGEventMask { return CGEventMask(1) << CGEventMask(t.rawValue) }
 
     func installTapIfNeeded() {
         if tap != nil { return }
-        let mask: CGEventMask =
-            (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue) |
-            (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.otherMouseUp.rawValue)
+        var mask: CGEventMask = 0
+        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp,
+                                    .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+        for t in types { mask |= maskBit(t) }
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
                                         options: .defaultTap, eventsOfInterest: mask,
                                         callback: tapCallback, userInfo: nil) else { return }
@@ -89,98 +269,143 @@ final class Core {
         CGEvent.tapEnable(tap: t, enable: true)
     }
 
+    private func matchBinding(keyCode: Int, mouse: Int, mods: Int) -> String? {
+        for b in bindings {
+            if b.key.mods != mods { continue }
+            if mouse == 0 && b.key.mouse == 0 && b.key.keyCode == keyCode { return b.id }
+            if mouse != 0 && b.key.mouse == mouse { return b.id }
+        }
+        return nil
+    }
+
     func handle(type: CGEventType, event: CGEvent) -> Bool {
         switch type {
         case .keyDown:
             let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            if recording && !isRepeat { recordKey(code, true) }
 
             if code == 53 && !isRepeat {
                 let now = ProcessInfo.processInfo.systemUptime
                 if lastEsc != 0 && now - lastEsc <= 0.5 {
                     lastEsc = 0
-                    capturing = false
-                    DispatchQueue.main.async { self.onEmergency?() }
+                    captureMode = 0
+                    if recording {
+                        recording = false
+                        DispatchQueue.main.async { self.onRecordStop?() }
+                    } else {
+                        DispatchQueue.main.async { self.onEmergency?() }
+                    }
                 } else {
                     lastEsc = now
                 }
             }
 
-            if capturing {
+            if recording { return false }
+
+            if captureMode != 0 {
                 keySwallowed.insert(code)
                 if !isRepeat {
-                    capturing = false
+                    let mode = captureMode
+                    captureMode = 0
                     if code == 53 {
                         DispatchQueue.main.async { self.onCancelled?() }
                     } else {
-                        let h = Hotkey(keyCode: code, mouse: 0, mods: modsFrom(event.flags))
+                        let h = Hotkey(keyCode: code, mouse: 0, mods: mode == 1 ? modsFrom(event.flags) : 0)
                         DispatchQueue.main.async { self.onCaptured?(h) }
                     }
                 }
                 return true
             }
 
-            if masterOn, let h = bound, h.mouse == 0, h.keyCode == code, h.mods == modsFrom(event.flags) {
+            if masterOn, let id = matchBinding(keyCode: code, mouse: 0, mods: modsFrom(event.flags)) {
                 keySwallowed.insert(code)
-                if !isRepeat { DispatchQueue.main.async { self.onToggle?() } }
+                if !isRepeat { DispatchQueue.main.async { self.onHotkey?(id) } }
                 return true
             }
             return false
 
         case .keyUp:
             let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            if recording { recordKey(code, false) }
             return keySwallowed.remove(code) != nil
+
+        case .flagsChanged:
+            if recording {
+                let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+                if let flag = modifierFlag(code) { recordKey(code, event.flags.contains(flag)) }
+            }
+            return false
+
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
+            if recording {
+                let isLeft = (type == .leftMouseDown || type == .leftMouseUp)
+                let down = (type == .leftMouseDown || type == .rightMouseDown)
+                recordMouse(isLeft ? 1 : 2, down, event.location)
+            }
+            return false
 
         case .otherMouseDown:
             let btn = Int(event.getIntegerValueField(.mouseEventButtonNumber)) + 1
             if btn < 3 { return false }
-            if capturing {
-                capturing = false
+            if recording { recordMouse(btn, true, event.location); return false }
+            if captureMode == 1 {
+                captureMode = 0
                 mouseSwallowed.insert(btn)
                 let h = Hotkey(keyCode: -1, mouse: btn, mods: modsFrom(event.flags))
                 DispatchQueue.main.async { self.onCaptured?(h) }
                 return true
             }
-            if masterOn, let h = bound, h.mouse == btn, h.mods == modsFrom(event.flags) {
+            if captureMode == 0, masterOn, let id = matchBinding(keyCode: -1, mouse: btn, mods: modsFrom(event.flags)) {
                 mouseSwallowed.insert(btn)
-                DispatchQueue.main.async { self.onToggle?() }
+                DispatchQueue.main.async { self.onHotkey?(id) }
                 return true
             }
             return false
 
         case .otherMouseUp:
             let btn = Int(event.getIntegerValueField(.mouseEventButtonNumber)) + 1
+            if recording { recordMouse(btn, false, event.location); return false }
             return mouseSwallowed.remove(btn) != nil
 
         default:
             return false
         }
     }
+}
 
+func tapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
+    let core = Core.shared
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        if let t = core.tap { CGEvent.tapEnable(tap: t, enable: true) }
+        return Unmanaged.passUnretained(event)
+    }
+    if event.getIntegerValueField(.eventSourceUserData) == Core.marker { return Unmanaged.passUnretained(event) }
+    return core.handle(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
+}
 
-    func startClickThread() {
-        let t = Thread { [unowned self] in self.clickLoop() }
+final class ClickerEngine {
+    static let shared = ClickerEngine()
+    var active = false
+    var cps = 10
+    var delayMs = 0
+    var buttonIndex = 0
+    var overWindow = false
+
+    func start() {
+        let t = Thread { [unowned self] in self.loop() }
         t.qualityOfService = .userInteractive
         t.start()
     }
 
-    private func nowSec() -> Double { return Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0 }
-
-    private func cursorOverWindow() -> Bool {
-        let r = getWindowRect()
-        if r.isNull { return false }
-        guard let loc = CGEvent(source: nil)?.location else { return false }
-        return r.contains(loc)
-    }
-
-    private func clickLoop() {
+    private func loop() {
         var start = 0.0
         var sent: Int64 = 0
         var lastPeriod = -1.0
         var wasActive = false
 
         while true {
-            if !clicking { wasActive = false; overWindow = false; usleep(4000); continue }
+            if !active { wasActive = false; overWindow = false; usleep(4000); continue }
 
             let now = nowSec()
             let period = 1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0
@@ -189,7 +414,7 @@ final class Core {
             let due = Int64((now - start) / period) + 1
             var n = due - sent
 
-            if cursorOverWindow() {
+            if Core.shared.cursorOverWindow() {
                 overWindow = true
                 sent = due
                 usleep(10000)
@@ -210,63 +435,502 @@ final class Core {
     }
 
     private func sendClicks(_ n: Int) {
-        let src = CGEventSource(stateID: .hidSystemState)
-        let loc = CGEvent(source: nil)?.location ?? .zero
-        let downType: CGEventType, upType: CGEventType, button: CGMouseButton
-        switch buttonIndex {
-        case 1: downType = .rightMouseDown; upType = .rightMouseUp; button = .right
-        case 2: downType = .otherMouseDown; upType = .otherMouseUp; button = .center
-        default: downType = .leftMouseDown; upType = .leftMouseUp; button = .left
-        }
+        let btn = buttonIndex == 1 ? 2 : (buttonIndex == 2 ? 3 : 1)
+        let loc = cursorLocation()
         for _ in 0..<n {
-            post(downType, button, loc, src)
+            Input.mouse(btn, true, at: loc)
             if n == 1 {
                 let end = nowSec() + 0.0003
                 while nowSec() < end {}
             }
-            post(upType, button, loc, src)
+            Input.mouse(btn, false, at: loc)
+        }
+    }
+}
+
+final class KeyEngine {
+    static let shared = KeyEngine()
+    var active = false
+    var paused = false
+    var keyCode = -1
+    var mode = 0
+    var cps = 10
+    var delayMs = 0
+    var downMs = 20
+    var repeatCount = 0
+    var holdMs = 1000
+    var pauseMs = 100
+    var onFinished: (() -> Void)?
+    private var held = -1
+
+    func start() {
+        let t = Thread { [unowned self] in self.loop() }
+        t.qualityOfService = .userInteractive
+        t.start()
+    }
+
+    func shutdown() {
+        active = false
+        if held >= 0 { Input.key(held, false, flags: []); held = -1 }
+    }
+
+    private func finish() {
+        active = false
+        paused = false
+        DispatchQueue.main.async { self.onFinished?() }
+    }
+
+    private func down(_ code: Int) { held = code; Input.key(code, true, flags: []) }
+    private func up(_ code: Int) { Input.key(code, false, flags: []); held = -1 }
+
+    private func waitUntil(_ target: Double) -> Bool {
+        while true {
+            if !active { return false }
+            if Core.shared.mainFocused { return false }
+            let r = target - nowSec()
+            if r <= 0 { return true }
+            if r > 0.003 { usleep(1000) }
         }
     }
 
-    private func post(_ type: CGEventType, _ button: CGMouseButton, _ loc: CGPoint, _ src: CGEventSource?) {
-        guard let e = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: loc, mouseButton: button) else { return }
-        e.setIntegerValueField(.mouseEventClickState, value: 1)
-        e.setIntegerValueField(.eventSourceUserData, value: Core.marker)
-        e.post(tap: .cghidEventTap)
+    private func loop() {
+        while true {
+            if !active { usleep(4000); continue }
+            if Core.shared.mainFocused { paused = true; usleep(20000); continue }
+            paused = false
+            let code = keyCode
+            if code < 0 { finish(); continue }
+            if mode == 0 { runClick(code) } else { runHold(code) }
+        }
+    }
+
+    private func runClick(_ code: Int) {
+        var period = -1.0
+        var start = 0.0
+        var k: Int64 = 0
+        while active {
+            let p = 1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0
+            if p != period { period = p; start = nowSec(); k = 0 }
+            if !waitUntil(start + Double(k) * period) { return }
+            down(code)
+            var ok = true
+            if downMs > 0 { ok = waitUntil(nowSec() + Double(downMs) / 1000.0) }
+            up(code)
+            if !ok { return }
+            k += 1
+            if repeatCount > 0 && k >= Int64(repeatCount) { finish(); return }
+        }
+    }
+
+    private func runHold(_ code: Int) {
+        var k: Int64 = 0
+        while active {
+            down(code)
+            let ok = waitUntil(nowSec() + (holdMs <= 0 ? 1e9 : Double(holdMs) / 1000.0))
+            up(code)
+            if !ok { return }
+            k += 1
+            if repeatCount > 0 && k >= Int64(repeatCount) { finish(); return }
+            if pauseMs > 0 && !waitUntil(nowSec() + Double(pauseMs) / 1000.0) { return }
+        }
     }
 }
 
-func tapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
-    let core = Core.shared
-    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        if let t = core.tap { CGEvent.tapEnable(tap: t, enable: true) }
-        return Unmanaged.passUnretained(event)
+final class MacroPlayer {
+    static let shared = MacroPlayer()
+    var running = false
+    var waiting = false
+    var currentId: String?
+    var onFinished: (() -> Void)?
+    private var stopFlag = false
+
+    func play(_ source: Macro) {
+        if running { return }
+        let m = source.clone()
+        running = true
+        waiting = false
+        stopFlag = false
+        currentId = m.id
+        let t = Thread { [unowned self] in self.run(m) }
+        t.qualityOfService = .userInteractive
+        t.start()
     }
-    if event.getIntegerValueField(.eventSourceUserData) == Core.marker { return Unmanaged.passUnretained(event) }
-    return core.handle(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
+
+    func stop() { stopFlag = true }
+
+    private func until(_ target: Double) -> Bool {
+        while true {
+            if stopFlag { return false }
+            let r = target - nowSec()
+            if r <= 0 { return true }
+            if r > 0.003 { usleep(1000) }
+        }
+    }
+
+    private func run(_ m: Macro) {
+        var heldKeys = Set<Int>()
+        var heldBtns = Set<Int>()
+        var blockedKeys = Set<Int>()
+        var blockedBtns = Set<Int>()
+        var heldFlags: CGEventFlags = []
+
+        waiting = true
+        while !stopFlag && Core.shared.mainFocused { usleep(20000) }
+        waiting = false
+
+        var loops = 0
+        outer: while !stopFlag {
+            let t0 = nowSec()
+            let scale = 100.0 / Double(max(10, m.speedPct))
+            for e in m.events {
+                if !until(t0 + Double(e.t) / 1000.0 * scale) { break outer }
+                switch e.kind {
+                case 0:
+                    if Core.shared.mainFocused { blockedKeys.insert(e.code); continue }
+                    if let f = modifierFlag(e.code) { heldFlags.insert(f) }
+                    Input.key(e.code, true, flags: heldFlags)
+                    heldKeys.insert(e.code)
+                case 1:
+                    if blockedKeys.remove(e.code) != nil { continue }
+                    if let f = modifierFlag(e.code) { heldFlags.remove(f) }
+                    Input.key(e.code, false, flags: heldFlags)
+                    heldKeys.remove(e.code)
+                default:
+                    let loc = CGPoint(x: e.x, y: e.y)
+                    if m.usePos { CGWarpMouseCursorPosition(loc) }
+                    let at = m.usePos ? loc : cursorLocation()
+                    if e.kind == 2 {
+                        if Core.shared.cursorOverWindow() { blockedBtns.insert(e.code); continue }
+                        Input.mouse(e.code, true, at: at)
+                        heldBtns.insert(e.code)
+                    } else {
+                        if blockedBtns.remove(e.code) != nil { continue }
+                        Input.mouse(e.code, false, at: at)
+                        heldBtns.remove(e.code)
+                    }
+                }
+            }
+            loops += 1
+            if m.repeatCount != 0 && loops >= m.repeatCount { break }
+            if m.events.isEmpty { break }
+        }
+
+        for k in heldKeys { Input.key(k, false, flags: []) }
+        for b in heldBtns { Input.mouse(b, false, at: cursorLocation()) }
+        running = false
+        waiting = false
+        currentId = nil
+        DispatchQueue.main.async { self.onFinished?() }
+    }
 }
 
+final class FlippedView: NSView {
+    override var isFlipped: Bool { return true }
+}
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowDelegate {
+final class CaptureField: NSObject {
+    static weak var current: CaptureField?
+    let button = NSButton(title: "(none)", target: nil, action: nil)
+    var value: Hotkey?
+    let mode: Int
+    var onChange: (() -> Void)?
+
+    init(mode: Int) {
+        self.mode = mode
+        super.init()
+        button.bezelStyle = .rounded
+        button.target = self
+        button.action = #selector(begin)
+    }
+
+    func set(_ h: Hotkey?) { value = h; show() }
+
+    func show() { button.title = value?.text ?? "(none)" }
+
+    @objc func begin() {
+        CaptureField.current?.show()
+        CaptureField.current = self
+        let core = Core.shared
+        button.title = mode == 2 ? "Press a key..." : "Press a key or mouse button..."
+        core.onCaptured = { [weak self] h in
+            guard let s = self else { return }
+            s.value = h
+            s.show()
+            CaptureField.current = nil
+            s.onChange?()
+        }
+        core.onCancelled = { [weak self] in
+            self?.show()
+            CaptureField.current = nil
+        }
+        core.captureMode = mode
+    }
+
+    static func cancelAll() {
+        Core.shared.captureMode = 0
+        current?.show()
+        current = nil
+    }
+}
+
+final class NumField: NSObject, NSTextFieldDelegate {
+    let field = NSTextField(string: "")
+    let stepper = NSStepper()
+    let minV: Int
+    let maxV: Int
+    var onChange: (() -> Void)?
+    private(set) var value: Int
+
+    init(min: Int, max: Int, value: Int, step: Int = 1) {
+        minV = min; maxV = max; self.value = value
+        super.init()
+        field.delegate = self
+        field.stringValue = "\(value)"
+        stepper.minValue = Double(min)
+        stepper.maxValue = Double(max)
+        stepper.increment = Double(step)
+        stepper.integerValue = value
+        stepper.target = self
+        stepper.action = #selector(stepped)
+    }
+
+    func place(_ parent: NSView, x: CGFloat, y: CGFloat, w: CGFloat) {
+        field.frame = NSRect(x: x, y: y, width: w, height: 22)
+        stepper.frame = NSRect(x: x + w + 2, y: y, width: 16, height: 22)
+        parent.addSubview(field)
+        parent.addSubview(stepper)
+    }
+
+    func set(_ v: Int, notify: Bool = true) {
+        let c = Swift.min(maxV, Swift.max(minV, v))
+        value = c
+        stepper.integerValue = c
+        if field.stringValue != "\(c)" { field.stringValue = "\(c)" }
+        if notify { onChange?() }
+    }
+
+    @objc func stepped() { set(stepper.integerValue) }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if let v = Int(field.stringValue), v >= minV, v <= maxV {
+            value = v
+            stepper.integerValue = v
+            onChange?()
+        }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        set(Int(field.stringValue) ?? value)
+    }
+}
+
+final class MacroListView: NSView {
+    override var isFlipped: Bool { return true }
+    let rowH: CGFloat = 38
+    var items: [Macro] = []
+    var runningId: String?
+    var onPlay: ((Macro) -> Void)?
+    var onEdit: ((Macro) -> Void)?
+    var onDelete: ((Macro) -> Void)?
+    var hoverRow = -1
+    var hoverIcon = -1
+    private var area: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let a = area { removeTrackingArea(a) }
+        let a = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(a)
+        area = a
+    }
+
+    func iconRect(_ row: Int, _ icon: Int) -> NSRect {
+        let size: CGFloat = 24, gap: CGFloat = 4
+        let startX = bounds.width - 8 - (3 * size + 2 * gap)
+        return NSRect(x: startX + CGFloat(icon) * (size + gap), y: CGFloat(row) * rowH + (rowH - size) / 2, width: size, height: size)
+    }
+
+    func iconAt(_ row: Int, _ p: NSPoint) -> Int {
+        for i in 0..<3 where iconRect(row, i).contains(p) { return i }
+        return -1
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        var row = Int(p.y / rowH)
+        if row < 0 || row >= items.count { row = -1 }
+        let icon = row >= 0 ? iconAt(row, p) : -1
+        if row != hoverRow || icon != hoverIcon {
+            hoverRow = row
+            hoverIcon = icon
+            switch icon {
+            case 0: toolTip = (row >= 0 && items[row].id == runningId) ? "Stop" : "Start"
+            case 1: toolTip = "Edit"
+            case 2: toolTip = "Delete"
+            default: toolTip = nil
+            }
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverRow = -1
+        hoverIcon = -1
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let row = Int(p.y / rowH)
+        if row < 0 || row >= items.count { return }
+        let m = items[row]
+        switch iconAt(row, p) {
+        case 0: onPlay?(m)
+        case 1: onEdit?(m)
+        case 2: onDelete?(m)
+        default: break
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.textBackgroundColor.setFill()
+        bounds.fill()
+        let green = NSColor(calibratedRed: 0.16, green: 0.63, blue: 0.27, alpha: 1)
+        let red = NSColor(calibratedRed: 0.80, green: 0.20, blue: 0.20, alpha: 1)
+        let nameAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]
+        let subAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10.5), .foregroundColor: NSColor.secondaryLabelColor]
+
+        for (i, m) in items.enumerated() {
+            let y = CGFloat(i) * rowH
+            if i == hoverRow {
+                NSColor.selectedContentBackgroundColor.withAlphaComponent(0.15).setFill()
+                NSRect(x: 0, y: y, width: bounds.width, height: rowH).fill()
+            }
+            let running = (m.id == runningId)
+            if running {
+                green.setFill()
+                NSRect(x: 0, y: y, width: 4, height: rowH).fill()
+            }
+            (m.name as NSString).draw(at: NSPoint(x: 12, y: y + 3), withAttributes: nameAttrs)
+            let sub = (m.key?.text ?? "no hotkey") + "  -  \(describeEvents(m.events).count) actions"
+            (sub as NSString).draw(at: NSPoint(x: 12, y: y + 21), withAttributes: subAttrs)
+            NSColor.separatorColor.setFill()
+            NSRect(x: 0, y: y + rowH - 1, width: bounds.width, height: 1).fill()
+
+            if i == hoverRow {
+                for k in 0..<3 {
+                    let r = iconRect(i, k)
+                    if k == hoverIcon {
+                        NSColor.selectedContentBackgroundColor.withAlphaComponent(0.25).setFill()
+                        NSBezierPath(ovalIn: r).fill()
+                    }
+                    drawIcon(k, r, running, green, red)
+                }
+            }
+        }
+    }
+
+    private func drawIcon(_ icon: Int, _ r: NSRect, _ running: Bool, _ green: NSColor, _ red: NSColor) {
+        if icon == 0 {
+            if running {
+                red.setFill()
+                NSRect(x: r.minX + 7, y: r.minY + 7, width: 10, height: 10).fill()
+            } else {
+                green.setFill()
+                let p = NSBezierPath()
+                p.move(to: NSPoint(x: r.minX + 8, y: r.minY + 5))
+                p.line(to: NSPoint(x: r.minX + 8, y: r.minY + 19))
+                p.line(to: NSPoint(x: r.minX + 19, y: r.minY + 12))
+                p.close()
+                p.fill()
+            }
+        } else if icon == 1 {
+            NSColor.secondaryLabelColor.setStroke()
+            NSColor.secondaryLabelColor.setFill()
+            let p = NSBezierPath()
+            p.lineWidth = 3
+            p.move(to: NSPoint(x: r.minX + 8, y: r.minY + 16))
+            p.line(to: NSPoint(x: r.minX + 17, y: r.minY + 7))
+            p.stroke()
+            let t = NSBezierPath()
+            t.move(to: NSPoint(x: r.minX + 6, y: r.minY + 19))
+            t.line(to: NSPoint(x: r.minX + 6, y: r.minY + 15))
+            t.line(to: NSPoint(x: r.minX + 10, y: r.minY + 18))
+            t.close()
+            t.fill()
+        } else {
+            red.setStroke()
+            let p = NSBezierPath()
+            p.lineWidth = 2
+            p.move(to: NSPoint(x: r.minX + 6, y: r.minY + 8))
+            p.line(to: NSPoint(x: r.minX + 18, y: r.minY + 8))
+            p.appendRect(NSRect(x: r.minX + 10, y: r.minY + 5, width: 4, height: 3))
+            p.appendRect(NSRect(x: r.minX + 8, y: r.minY + 8, width: 8, height: 11))
+            p.stroke()
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabViewDelegate,
+                         NSTableViewDataSource, NSTableViewDelegate {
     let core = Core.shared
+    let clicker = ClickerEngine.shared
+    let keys = KeyEngine.shared
+    let player = MacroPlayer.shared
+
     var window: NSWindow!
-    let hotkeyBtn = NSButton(title: "", target: nil, action: nil)
-    let clearBtn = NSButton(title: "Clear", target: nil, action: nil)
-    let cpsField = NSTextField(string: "10")
-    let cpsStep = NSStepper()
-    let delayField = NSTextField(string: "0")
-    let delayStep = NSStepper()
+    var root = FlippedView(frame: NSRect(x: 0, y: 0, width: 350, height: 446))
+    var tabView = NSTabView()
+    var activity: NSObjectProtocol?
+
+    let clickHot = CaptureField(mode: 1)
+    var cpsField = NumField(min: 1, max: 999, value: 10)
+    var delayField = NumField(min: 0, max: 5000, value: 0, step: 5)
     let presetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let buttonPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let startBtn = NSButton(title: "Start", target: nil, action: nil)
     let stopBtn = NSButton(title: "Stop", target: nil, action: nil)
+    var applyingPreset = false
+
+    let keysHot = CaptureField(mode: 1)
+    let keyField = CaptureField(mode: 2)
+    let modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let clickPanel = FlippedView(frame: NSRect(x: 12, y: 134, width: 310, height: 100))
+    let holdPanel = FlippedView(frame: NSRect(x: 12, y: 134, width: 310, height: 100))
+    let kRate = NumField(min: 1, max: 999, value: 10)
+    let kDelay = NumField(min: 0, max: 60000, value: 0, step: 10)
+    let kDown = NumField(min: 0, max: 60000, value: 20, step: 5)
+    let kRepeat = NumField(min: 0, max: 999999, value: 0)
+    let hDur = NumField(min: 0, max: 3600000, value: 1000, step: 50)
+    let hPause = NumField(min: 0, max: 60000, value: 100, step: 10)
+    let hRepeat = NumField(min: 0, max: 999999, value: 0)
+    let kStart = NSButton(title: "Start", target: nil, action: nil)
+    let kStop = NSButton(title: "Stop", target: nil, action: nil)
+
+    let macroList = MacroListView()
+    let listScroll = NSScrollView()
+    let macrosHeader = NSTextField(labelWithString: "Your macros")
+    let newBtn = NSButton(title: "+", target: nil, action: nil)
+    let editPanel = FlippedView(frame: NSRect(x: 0, y: 0, width: 334, height: 302))
+    let nameField = NSTextField(string: "")
+    let macroHot = CaptureField(mode: 1)
+    let mRepeat = NumField(min: 0, max: 999999, value: 1)
+    let mSpeed = NumField(min: 10, max: 1000, value: 100, step: 10)
+    let usePosCheck = NSButton(checkboxWithTitle: "Move cursor to recorded click positions", target: nil, action: nil)
+    let recordBtn = NSButton(title: "Record", target: nil, action: nil)
+    let recStatus = NSTextField(labelWithString: "Records keys and mouse buttons")
+    let table = NSTableView()
+    let tableScroll = NSScrollView()
+    var actionRows: [ActionRow] = []
+    var macros: [Macro] = []
+    var editing: Macro?
+    var editingNew = false
+    var recordingActive = false
+
     let masterBtn = NSButton(title: "", target: nil, action: nil)
     let statusLabel = NSTextField(labelWithString: "")
     var emergency = false
-    var applyingPreset = false
-    var activity: NSObjectProtocol?
-
-    let H: CGFloat = 300
 
     func applicationDidFinishLaunching(_ n: Notification) {
         activity = ProcessInfo.processInfo.beginActivity(
@@ -274,30 +938,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
         buildMenu()
         buildWindow()
-        loadSettings()
+        loadAll()
         wireCore()
+        rebuildBindings()
+        refreshMacroList()
 
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
         core.installTapIfNeeded()
-        core.startClickThread()
+        clicker.start()
+        keys.start()
 
         Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
             self?.core.installTapIfNeeded()
             self?.updateWindowRect()
             self?.refresh()
         }
-        showHotkey()
         refresh()
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { return true }
 
-    func applicationWillTerminate(_ n: Notification) { saveSettings(); core.clicking = false }
+    func applicationWillTerminate(_ n: Notification) {
+        saveAll()
+        clicker.active = false
+        player.stop()
+        keys.shutdown()
+        usleep(120000)
+    }
 
-    func windowDidResignKey(_ n: Notification) { cancelCapture() }
+    func windowDidBecomeKey(_ n: Notification) { core.mainFocused = true }
 
+    func windowDidResignKey(_ n: Notification) {
+        core.mainFocused = false
+        CaptureField.cancelAll()
+    }
+
+    func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        CaptureField.cancelAll()
+        window.makeFirstResponder(nil)
+    }
 
     func buildMenu() {
         let main = NSMenu()
@@ -309,158 +990,464 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         NSApp.mainMenu = main
     }
 
-    func place(_ v: NSView, _ x: CGFloat, _ top: CGFloat, _ w: CGFloat, _ h: CGFloat) {
-        v.frame = NSRect(x: x, y: H - top - h, width: w, height: h)
-        window.contentView!.addSubview(v)
+    func add(_ v: NSView, to parent: NSView, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) {
+        v.frame = NSRect(x: x, y: y, width: w, height: h)
+        parent.addSubview(v)
     }
 
-    func label(_ s: String) -> NSTextField { return NSTextField(labelWithString: s) }
+    func label(_ s: String, _ parent: NSView, _ x: CGFloat, _ y: CGFloat) {
+        let l = NSTextField(labelWithString: s)
+        l.frame = NSRect(x: x, y: y, width: 320, height: 17)
+        parent.addSubview(l)
+    }
+
+    func button(_ b: NSButton, _ parent: NSView, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ action: Selector) {
+        b.bezelStyle = .rounded
+        b.target = self
+        b.action = action
+        add(b, to: parent, x, y, w, h)
+    }
 
     func buildWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 310, height: H),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 350, height: 446),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "EZclicker"
         window.delegate = self
         window.isReleasedWhenClosed = false
+        window.acceptsMouseMovedEvents = true
+        window.contentView = root
         window.center()
 
-        place(label("Hotkey (click box, then press key / mouse button):"), 12, 10, 290, 18)
+        tabView.frame = NSRect(x: 4, y: 4, width: 342, height: 340)
+        tabView.delegate = self
+        root.addSubview(tabView)
 
-        hotkeyBtn.bezelStyle = .rounded
-        hotkeyBtn.target = self; hotkeyBtn.action = #selector(beginCapture)
-        place(hotkeyBtn, 12, 30, 226, 26)
-        clearBtn.bezelStyle = .rounded
-        clearBtn.target = self; clearBtn.action = #selector(clearHotkey)
-        place(clearBtn, 244, 30, 56, 26)
+        let clickerPage = FlippedView(frame: NSRect(x: 0, y: 0, width: 334, height: 302))
+        let macrosPage = FlippedView(frame: NSRect(x: 0, y: 0, width: 334, height: 302))
+        let keysPage = FlippedView(frame: NSRect(x: 0, y: 0, width: 334, height: 302))
+        for (title, page) in [("Clicker", clickerPage), ("Macros", macrosPage), ("Keys", keysPage)] {
+            let item = NSTabViewItem(identifier: title)
+            item.label = title
+            item.view = page
+            tabView.addTabViewItem(item)
+        }
 
-        place(label("Clicks/sec (1-999):"), 12, 70, 110, 18)
-        cpsField.delegate = self
-        place(cpsField, 120, 66, 44, 22)
-        cpsStep.minValue = 1; cpsStep.maxValue = 999; cpsStep.integerValue = 10
-        cpsStep.target = self; cpsStep.action = #selector(cpsStepped)
-        place(cpsStep, 166, 66, 19, 22)
+        buildClickerPage(clickerPage)
+        buildKeysPage(keysPage)
+        buildMacrosPage(macrosPage)
 
-        place(label("Delay (ms):"), 196, 70, 70, 18)
-        delayField.delegate = self
-        place(delayField, 262, 66, 38, 22)
-        delayStep.minValue = 0; delayStep.maxValue = 5000; delayStep.increment = 5
-        delayStep.target = self; delayStep.action = #selector(delayStepped)
-        place(delayStep, 281, 90, 19, 22)
-
-        place(label("Preset:"), 12, 118, 60, 18)
-        presetPopup.addItems(withTitles: ["Custom", "BedWars (150 CPS)"])
-        presetPopup.target = self; presetPopup.action = #selector(presetChanged)
-        place(presetPopup, 112, 114, 188, 26)
-
-        place(label("Mouse button to click:"), 12, 152, 150, 18)
-        buttonPopup.addItems(withTitles: ["Left", "Right", "Middle"])
-        buttonPopup.target = self; buttonPopup.action = #selector(buttonChanged)
-        place(buttonPopup, 190, 148, 110, 26)
-
-        startBtn.bezelStyle = .rounded; startBtn.target = self; startBtn.action = #selector(startTapped)
-        place(startBtn, 12, 184, 140, 34)
-        stopBtn.bezelStyle = .rounded; stopBtn.target = self; stopBtn.action = #selector(stopTapped)
-        place(stopBtn, 160, 184, 140, 34)
-
-        masterBtn.bezelStyle = .rounded; masterBtn.target = self; masterBtn.action = #selector(masterTapped)
-        place(masterBtn, 12, 226, 288, 28)
+        button(masterBtn, root, 12, 352, 326, 28, #selector(masterTapped))
 
         statusLabel.alignment = .center
         statusLabel.font = NSFont.boldSystemFont(ofSize: 12)
-        place(statusLabel, 12, 260, 288, 18)
+        add(statusLabel, to: root, 12, 388, 326, 18)
 
-        let hint = label("Double-tap Esc = emergency shut-off. Clicks pause over this window.")
+        let hint = NSTextField(labelWithString: "Double-tap Esc = emergency shut-off / stop recording.\nInput is paused while this window is in use.")
         hint.font = NSFont.systemFont(ofSize: 10)
         hint.textColor = .secondaryLabelColor
         hint.alignment = .center
-        place(hint, 6, 280, 298, 14)
+        add(hint, to: root, 6, 410, 338, 30)
 
         window.makeKeyAndOrderFront(nil)
+        core.mainFocused = true
+    }
+
+    func buildClickerPage(_ p: NSView) {
+        label("Hotkey (click box, then press key / mouse button):", p, 12, 8)
+        add(clickHot.button, to: p, 12, 28, 236, 26)
+        let clear = NSButton(title: "Clear", target: self, action: #selector(clearClickHot))
+        button(clear, p, 254, 28, 60, 26, #selector(clearClickHot))
+        clickHot.onChange = { [weak self] in self?.rebuildBindings() }
+
+        label("Clicks/sec (1-999):", p, 12, 70)
+        cpsField.place(p, x: 124, y: 67, w: 44)
+        cpsField.onChange = { [weak self] in
+            guard let s = self else { return }
+            s.clicker.cps = s.cpsField.value
+            if !s.applyingPreset { s.presetPopup.selectItem(at: 0) }
+        }
+        label("Delay (ms):", p, 196, 70)
+        delayField.place(p, x: 262, y: 67, w: 40)
+        delayField.onChange = { [weak self] in
+            guard let s = self else { return }
+            s.clicker.delayMs = s.delayField.value
+            if !s.applyingPreset { s.presetPopup.selectItem(at: 0) }
+        }
+
+        label("Preset:", p, 12, 104)
+        presetPopup.addItems(withTitles: ["Custom", "BedWars (150 CPS)"])
+        presetPopup.target = self
+        presetPopup.action = #selector(presetChanged)
+        add(presetPopup, to: p, 124, 100, 196, 26)
+
+        label("Mouse button to click:", p, 12, 138)
+        buttonPopup.addItems(withTitles: ["Left", "Right", "Middle"])
+        buttonPopup.target = self
+        buttonPopup.action = #selector(buttonChanged)
+        add(buttonPopup, to: p, 190, 134, 130, 26)
+
+        button(startBtn, p, 12, 176, 150, 36, #selector(startTapped))
+        button(stopBtn, p, 170, 176, 150, 36, #selector(stopTapped))
+    }
+
+    func buildKeysPage(_ p: NSView) {
+        label("Start/stop hotkey (click box, then press key / mouse button):", p, 12, 8)
+        add(keysHot.button, to: p, 12, 28, 236, 26)
+        let clear = NSButton(title: "Clear", target: self, action: #selector(clearKeysHot))
+        button(clear, p, 254, 28, 60, 26, #selector(clearKeysHot))
+        keysHot.onChange = { [weak self] in self?.rebuildBindings() }
+
+        label("Key to press:", p, 12, 70)
+        add(keyField.button, to: p, 124, 66, 196, 26)
+        keyField.onChange = { [weak self] in self?.applyKeyParams() }
+
+        label("Mode:", p, 12, 104)
+        modePopup.addItems(withTitles: ["Click (tap the key)", "Hold (keep it down)"])
+        modePopup.target = self
+        modePopup.action = #selector(modeChanged)
+        add(modePopup, to: p, 124, 100, 196, 26)
+
+        p.addSubview(clickPanel)
+        label("Presses/sec (1-999):", clickPanel, 0, 2)
+        kRate.place(clickPanel, x: 210, y: 0, w: 56)
+        label("Delay between presses (ms):", clickPanel, 0, 28)
+        kDelay.place(clickPanel, x: 210, y: 26, w: 56)
+        label("Key down time (ms):", clickPanel, 0, 54)
+        kDown.place(clickPanel, x: 210, y: 52, w: 56)
+        label("Repeat (0 = until stopped):", clickPanel, 0, 80)
+        kRepeat.place(clickPanel, x: 210, y: 78, w: 56)
+
+        p.addSubview(holdPanel)
+        holdPanel.isHidden = true
+        label("Hold duration (ms, 0 = until stopped):", holdPanel, 0, 2)
+        hDur.place(holdPanel, x: 210, y: 0, w: 56)
+        label("Pause between holds (ms):", holdPanel, 0, 28)
+        hPause.place(holdPanel, x: 210, y: 26, w: 56)
+        label("Repeat (0 = until stopped):", holdPanel, 0, 54)
+        hRepeat.place(holdPanel, x: 210, y: 52, w: 56)
+
+        for f in [kRate, kDelay, kDown, kRepeat, hDur, hPause, hRepeat] {
+            f.onChange = { [weak self] in self?.applyKeyParams() }
+        }
+
+        button(kStart, p, 12, 244, 150, 36, #selector(startKeysTapped))
+        button(kStop, p, 170, 244, 150, 36, #selector(stopKeysTapped))
+    }
+
+    func buildMacrosPage(_ p: NSView) {
+        add(macrosHeader, to: p, 12, 10, 200, 17)
+        newBtn.font = NSFont.boldSystemFont(ofSize: 15)
+        button(newBtn, p, 270, 4, 50, 28, #selector(newMacroTapped))
+
+        listScroll.hasVerticalScroller = true
+        listScroll.borderType = .bezelBorder
+        listScroll.documentView = macroList
+        add(listScroll, to: p, 12, 38, 310, 258)
+        macroList.frame = NSRect(x: 0, y: 0, width: 290, height: 258)
+        macroList.onPlay = { [weak self] m in self?.togglePlay(m) }
+        macroList.onEdit = { [weak self] m in self?.openEditor(m) }
+        macroList.onDelete = { [weak self] m in self?.deleteMacro(m) }
+
+        p.addSubview(editPanel)
+        editPanel.isHidden = true
+        let e = editPanel
+
+        label("Name:", e, 12, 12)
+        add(nameField, to: e, 76, 8, 244, 24)
+
+        label("Hotkey:", e, 12, 44)
+        add(macroHot.button, to: e, 76, 40, 184, 26)
+        let clear = NSButton(title: "Clear", target: self, action: #selector(clearMacroHot))
+        button(clear, e, 266, 40, 54, 26, #selector(clearMacroHot))
+
+        label("Repeat (0 = loop):", e, 12, 80)
+        mRepeat.place(e, x: 124, y: 77, w: 48)
+        label("Speed %:", e, 200, 80)
+        mSpeed.place(e, x: 258, y: 77, w: 40)
+
+        usePosCheck.state = .on
+        add(usePosCheck, to: e, 12, 104, 310, 20)
+
+        button(recordBtn, e, 12, 130, 100, 28, #selector(toggleRecord))
+        recStatus.textColor = .secondaryLabelColor
+        recStatus.font = NSFont.systemFont(ofSize: 11)
+        add(recStatus, to: e, 120, 136, 204, 16)
+
+        let c1 = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("time"))
+        c1.title = "Time"
+        c1.width = 60
+        let c2 = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("action"))
+        c2.title = "Action"
+        c2.width = 230
+        table.addTableColumn(c1)
+        table.addTableColumn(c2)
+        table.allowsMultipleSelection = true
+        table.dataSource = self
+        table.delegate = self
+        tableScroll.documentView = table
+        tableScroll.hasVerticalScroller = true
+        tableScroll.borderType = .bezelBorder
+        add(tableScroll, to: e, 12, 166, 310, 100)
+
+        let del = NSButton(title: "Delete action", target: self, action: #selector(deleteSelectedActions))
+        button(del, e, 12, 272, 110, 26, #selector(deleteSelectedActions))
+        let save = NSButton(title: "Save", target: self, action: #selector(saveEditor))
+        button(save, e, 170, 272, 72, 26, #selector(saveEditor))
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelEditor))
+        button(cancel, e, 248, 272, 72, 26, #selector(cancelEditor))
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { return actionRows.count }
+
+    func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
+        if row < 0 || row >= actionRows.count { return nil }
+        return tableColumn?.identifier.rawValue == "time" ? actionRows[row].time : actionRows[row].text
     }
 
     func wireCore() {
-        core.onCaptured = { [weak self] h in self?.core.bound = h; self?.window.makeFirstResponder(nil); self?.showHotkey() }
-        core.onCancelled = { [weak self] in self?.showHotkey() }
-        core.onToggle = { [weak self] in self?.setClicking(!(self?.core.clicking ?? false)) }
+        core.onHotkey = { [weak self] id in self?.handleHotkey(id) }
         core.onEmergency = { [weak self] in self?.emergencyStop() }
+        core.onRecordStop = { [weak self] in
+            guard let s = self else { return }
+            if s.recordingActive { s.finishRecording() }
+        }
+        keys.onFinished = { [weak self] in self?.refresh() }
+        player.onFinished = { [weak self] in self?.refresh() }
     }
 
-
-    @objc func beginCapture() {
-        hotkeyBtn.title = "Press a key or mouse button..."
-        core.capturing = true
-    }
-
-    func cancelCapture() { if core.capturing { core.capturing = false; showHotkey() } }
-
-    @objc func clearHotkey() { core.capturing = false; core.bound = nil; showHotkey() }
+    @objc func clearClickHot() { CaptureField.cancelAll(); clickHot.set(nil); rebuildBindings() }
+    @objc func clearKeysHot() { CaptureField.cancelAll(); keysHot.set(nil); rebuildBindings() }
+    @objc func clearMacroHot() { CaptureField.cancelAll(); macroHot.set(nil) }
 
     @objc func startTapped() { setClicking(true) }
     @objc func stopTapped() { setClicking(false) }
-
-    @objc func masterTapped() {
-        core.masterOn.toggle()
-        if !core.masterOn { core.clicking = false } else { emergency = false }
-        refresh()
-    }
-
-    @objc func buttonChanged() { core.buttonIndex = buttonPopup.indexOfSelectedItem }
-
-    @objc func cpsStepped() { setCps(cpsStep.integerValue) }
-    @objc func delayStepped() { setDelay(delayStep.integerValue) }
+    @objc func buttonChanged() { clicker.buttonIndex = buttonPopup.indexOfSelectedItem }
 
     @objc func presetChanged() {
         if presetPopup.indexOfSelectedItem == 1 {
             applyingPreset = true
-            setCps(150); setDelay(0)
+            cpsField.set(150)
+            delayField.set(0)
             applyingPreset = false
         }
     }
 
-    func setCps(_ v: Int) {
-        let c = min(999, max(1, v))
-        core.cps = c; cpsStep.integerValue = c
-        if cpsField.integerValue != c || cpsField.stringValue != "\(c)" { cpsField.stringValue = "\(c)" }
-        if !applyingPreset { presetPopup.selectItem(at: 0) }
+    @objc func masterTapped() { setMaster(!core.masterOn) }
+
+    @objc func modeChanged() { updateKeyPanels(); applyKeyParams() }
+    @objc func startKeysTapped() { startKeys() }
+    @objc func stopKeysTapped() { keys.active = false; refresh() }
+
+    func updateKeyPanels() {
+        let click = modePopup.indexOfSelectedItem == 0
+        clickPanel.isHidden = !click
+        holdPanel.isHidden = click
     }
 
-    func setDelay(_ v: Int) {
-        let d = min(5000, max(0, v))
-        core.delayMs = d; delayStep.integerValue = d
-        if delayField.stringValue != "\(d)" { delayField.stringValue = "\(d)" }
-        if !applyingPreset { presetPopup.selectItem(at: 0) }
+    func applyKeyParams() {
+        keys.keyCode = keyField.value?.keyCode ?? -1
+        keys.mode = modePopup.indexOfSelectedItem
+        keys.cps = kRate.value
+        keys.delayMs = kDelay.value
+        keys.downMs = kDown.value
+        keys.holdMs = hDur.value
+        keys.pauseMs = hPause.value
+        keys.repeatCount = modePopup.indexOfSelectedItem == 0 ? kRepeat.value : hRepeat.value
     }
 
-    func controlTextDidChange(_ obj: Notification) {
-        guard let f = obj.object as? NSTextField else { return }
-        if f === cpsField, let v = Int(f.stringValue), v >= 1, v <= 999 { core.cps = v; cpsStep.integerValue = v; if !applyingPreset { presetPopup.selectItem(at: 0) } }
-        if f === delayField, let v = Int(f.stringValue), v >= 0, v <= 5000 { core.delayMs = v; delayStep.integerValue = v; if !applyingPreset { presetPopup.selectItem(at: 0) } }
+    func startKeys() {
+        if !core.masterOn { return }
+        if keyField.value == nil {
+            let a = NSAlert()
+            a.messageText = "Pick a key first"
+            a.informativeText = "Click the 'Key to press' box, then press the key."
+            a.beginSheetModal(for: window, completionHandler: nil)
+            return
+        }
+        applyKeyParams()
+        keys.active = true
+        refresh()
     }
 
-    func controlTextDidEndEditing(_ obj: Notification) {
-        guard let f = obj.object as? NSTextField else { return }
-        if f === cpsField { setCps(Int(f.stringValue) ?? core.cps) }
-        if f === delayField { setDelay(Int(f.stringValue) ?? core.delayMs) }
+    func rebuildBindings() {
+        var l: [Binding] = []
+        if let h = clickHot.value { l.append(Binding(id: "clicker", key: h)) }
+        if let h = keysHot.value { l.append(Binding(id: "keys", key: h)) }
+        for m in macros { if let h = m.key { l.append(Binding(id: "macro:" + m.id, key: h)) } }
+        core.bindings = l
+    }
+
+    func handleHotkey(_ id: String) {
+        if id == "clicker" { setClicking(!clicker.active) }
+        else if id == "keys" {
+            if keys.active { keys.active = false; refresh() } else { startKeys() }
+        } else if id.hasPrefix("macro:") {
+            let mid = String(id.dropFirst(6))
+            if let m = macros.first(where: { $0.id == mid }) { togglePlay(m) }
+        }
     }
 
     func setClicking(_ on: Bool) {
         if on && !core.masterOn { return }
         if on { emergency = false }
-        core.clicking = on
+        clicker.active = on
         refresh()
+    }
+
+    func setMaster(_ on: Bool) {
+        core.masterOn = on
+        if !on { stopEverything() } else { emergency = false }
+        refresh()
+    }
+
+    func stopEverything() {
+        clicker.active = false
+        keys.active = false
+        player.stop()
     }
 
     func emergencyStop() {
         emergency = true
         core.masterOn = false
-        core.clicking = false
+        stopEverything()
         window.makeFirstResponder(nil)
-        showHotkey()
         refresh()
     }
 
+    func togglePlay(_ m: Macro) {
+        if !core.masterOn || recordingActive { return }
+        if player.running {
+            if player.currentId == m.id { player.stop() }
+            return
+        }
+        if m.events.isEmpty { return }
+        player.play(m)
+        refresh()
+    }
 
-    func showHotkey() { hotkeyBtn.title = core.bound?.text ?? "(none)" }
+    func refreshMacroList() {
+        macroList.items = macros
+        let h = max(CGFloat(macros.count) * macroList.rowH, listScroll.contentSize.height)
+        macroList.frame = NSRect(x: 0, y: 0, width: listScroll.contentSize.width, height: h)
+        macroList.needsDisplay = true
+    }
+
+    func deleteMacro(_ m: Macro) {
+        let a = NSAlert()
+        a.messageText = "Delete macro \"\(m.name)\"?"
+        a.addButton(withTitle: "Delete")
+        a.addButton(withTitle: "Cancel")
+        a.alertStyle = .warning
+        if a.runModal() != .alertFirstButtonReturn { return }
+        if player.running && player.currentId == m.id { player.stop() }
+        macros.removeAll { $0.id == m.id }
+        saveMacros()
+        rebuildBindings()
+        refreshMacroList()
+    }
+
+    @objc func newMacroTapped() { openEditor(nil) }
+
+    func openEditor(_ m: Macro?) {
+        editingNew = (m == nil)
+        if let m = m { editing = m.clone() }
+        else {
+            let n = Macro()
+            n.name = "Macro \(macros.count + 1)"
+            editing = n
+        }
+        guard let ed = editing else { return }
+        nameField.stringValue = ed.name
+        macroHot.set(ed.key)
+        mRepeat.set(ed.repeatCount, notify: false)
+        mSpeed.set(ed.speedPct, notify: false)
+        usePosCheck.state = ed.usePos ? .on : .off
+        recStatus.stringValue = "Records keys and mouse buttons"
+        recordBtn.title = "Record"
+        refreshActions()
+        listScroll.isHidden = true
+        newBtn.isHidden = true
+        macrosHeader.isHidden = true
+        editPanel.isHidden = false
+        window.makeFirstResponder(nil)
+    }
+
+    func refreshActions() {
+        actionRows = describeEvents(editing?.events ?? [])
+        table.reloadData()
+    }
+
+    @objc func deleteSelectedActions() {
+        guard let ed = editing else { return }
+        var remove = Set<Int>()
+        for r in table.selectedRowIndexes where r < actionRows.count {
+            for i in actionRows[r].indices { remove.insert(i) }
+        }
+        if remove.isEmpty { return }
+        var keep: [MacroEvent] = []
+        for (i, e) in ed.events.enumerated() where !remove.contains(i) { keep.append(e) }
+        ed.events = keep
+        refreshActions()
+    }
+
+    @objc func toggleRecord() {
+        guard let ed = editing else { return }
+        if recordingActive { finishRecording(); return }
+        if !ed.events.isEmpty {
+            let a = NSAlert()
+            a.messageText = "Recording replaces the current actions. Continue?"
+            a.addButton(withTitle: "Record")
+            a.addButton(withTitle: "Cancel")
+            if a.runModal() != .alertFirstButtonReturn { return }
+        }
+        player.stop()
+        recordingActive = true
+        recordBtn.title = "Stop recording"
+        recStatus.stringValue = "Recording... double-tap Esc to stop"
+        core.beginRecording()
+        window.makeFirstResponder(nil)
+    }
+
+    func finishRecording() {
+        recordingActive = false
+        guard let ed = editing else { _ = core.endRecording(); return }
+        ed.events = core.endRecording()
+        recordBtn.title = "Record"
+        recStatus.stringValue = "\(ed.events.count) events recorded"
+        refreshActions()
+    }
+
+    @objc func saveEditor() {
+        if recordingActive { finishRecording() }
+        guard let ed = editing else { return }
+        var name = nameField.stringValue.trimmingCharacters(in: .whitespaces)
+        if name.isEmpty { name = "Macro \(macros.count + 1)" }
+        ed.name = name
+        ed.key = macroHot.value
+        ed.repeatCount = mRepeat.value
+        ed.speedPct = mSpeed.value
+        ed.usePos = usePosCheck.state == .on
+        if editingNew { macros.append(ed) }
+        else if let i = macros.firstIndex(where: { $0.id == ed.id }) { macros[i] = ed }
+        saveMacros()
+        rebuildBindings()
+        closeEditor()
+    }
+
+    @objc func cancelEditor() {
+        if recordingActive { recordingActive = false; _ = core.endRecording() }
+        closeEditor()
+    }
+
+    func closeEditor() {
+        editPanel.isHidden = true
+        listScroll.isHidden = false
+        newBtn.isHidden = false
+        macrosHeader.isHidden = false
+        editing = nil
+        refreshMacroList()
+        window.makeFirstResponder(nil)
+    }
 
     func updateWindowRect() {
         if window.isMiniaturized || !window.isVisible { core.setWindowRect(.null); return }
@@ -470,54 +1457,130 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     func refresh() {
-        let master = core.masterOn, active = core.clicking
+        let master = core.masterOn
         masterBtn.title = master ? "Master switch: ON  (click to turn everything OFF)" : "Master switch: OFF  (click to turn ON)"
-        startBtn.isEnabled = master && !active
-        stopBtn.isEnabled = active
+        startBtn.isEnabled = master && !clicker.active
+        stopBtn.isEnabled = clicker.active
+        kStart.isEnabled = master && !keys.active
+        kStop.isEnabled = keys.active
+        newBtn.isEnabled = !recordingActive
+
+        let running = player.running ? player.currentId : nil
+        if macroList.runningId != running { macroList.runningId = running; macroList.needsDisplay = true }
 
         if core.tap == nil {
             statusLabel.textColor = .systemOrange
             statusLabel.stringValue = "Grant Accessibility / Input Monitoring access..."
-        } else if !master {
+            return
+        }
+        if !master {
             statusLabel.textColor = .systemRed
-            statusLabel.stringValue = emergency ? "EMERGENCY STOP - turned OFF" : "OFF - hotkey and clicking disabled"
-        } else if active {
-            statusLabel.textColor = .systemGreen
-            statusLabel.stringValue = core.overWindow ? "Paused (cursor over this window)"
-                : "CLICKING at \(core.cps)/sec" + (core.delayMs > 0 ? " +\(core.delayMs)ms" : "")
-        } else {
+            statusLabel.stringValue = emergency ? "EMERGENCY STOP - turned OFF" : "OFF - hotkeys and automation disabled"
+            return
+        }
+        if recordingActive {
+            statusLabel.textColor = .systemOrange
+            statusLabel.stringValue = "RECORDING - double-tap Esc to stop"
+            return
+        }
+
+        var parts: [String] = []
+        if clicker.active { parts.append(clicker.overWindow ? "Clicker paused" : "Clicker \(clicker.cps)/s") }
+        if keys.active { parts.append(keys.paused ? "Keys paused" : "Keys running") }
+        if player.running {
+            let nm = macros.first(where: { $0.id == player.currentId })?.name ?? "Macro"
+            parts.append(player.waiting ? "Macro waiting (switch windows)" : nm + " playing")
+        }
+        if parts.isEmpty {
             statusLabel.textColor = .labelColor
             statusLabel.stringValue = "Idle"
-        }
-    }
-
-
-    func loadSettings() {
-        let d = UserDefaults.standard
-        if d.object(forKey: "cps") != nil { setCps(d.integer(forKey: "cps")) }
-        if d.object(forKey: "delay") != nil { setDelay(d.integer(forKey: "delay")) }
-        let b = d.integer(forKey: "button")
-        if b >= 0 && b <= 2 { buttonPopup.selectItem(at: b); core.buttonIndex = b }
-        if d.object(forKey: "keyCode") != nil {
-            let h = Hotkey(keyCode: d.integer(forKey: "keyCode"), mouse: d.integer(forKey: "mouse"), mods: d.integer(forKey: "mods"))
-            if h.keyCode >= 0 || h.mouse != 0 { core.bound = h }
-        }
-        presetPopup.selectItem(at: 0)
-    }
-
-    func saveSettings() {
-        let d = UserDefaults.standard
-        d.set(core.cps, forKey: "cps")
-        d.set(core.delayMs, forKey: "delay")
-        d.set(core.buttonIndex, forKey: "button")
-        if let h = core.bound {
-            d.set(h.keyCode, forKey: "keyCode"); d.set(h.mouse, forKey: "mouse"); d.set(h.mods, forKey: "mods")
         } else {
-            d.removeObject(forKey: "keyCode")
+            statusLabel.textColor = .systemGreen
+            statusLabel.stringValue = parts.joined(separator: "  |  ")
+        }
+    }
+
+    func loadAll() {
+        let d = UserDefaults.standard
+        if d.object(forKey: "cps") != nil { cpsField.set(d.integer(forKey: "cps"), notify: false); clicker.cps = cpsField.value }
+        if d.object(forKey: "delay") != nil { delayField.set(d.integer(forKey: "delay"), notify: false); clicker.delayMs = delayField.value }
+        let b = d.integer(forKey: "button")
+        if b >= 0 && b <= 2 { buttonPopup.selectItem(at: b); clicker.buttonIndex = b }
+        if let s = d.string(forKey: "clickhot") { clickHot.set(Hotkey.parse(s)) }
+        if let s = d.string(forKey: "keyshot") { keysHot.set(Hotkey.parse(s)) }
+        if let s = d.string(forKey: "keykey"), let h = Hotkey.parse(s), h.mouse == 0 { keyField.set(h) }
+        let mode = d.integer(forKey: "kmode")
+        if mode == 0 || mode == 1 { modePopup.selectItem(at: mode) }
+        if d.object(forKey: "krate") != nil { kRate.set(d.integer(forKey: "krate"), notify: false) }
+        if d.object(forKey: "kdelay") != nil { kDelay.set(d.integer(forKey: "kdelay"), notify: false) }
+        if d.object(forKey: "kdown") != nil { kDown.set(d.integer(forKey: "kdown"), notify: false) }
+        if d.object(forKey: "krepeat") != nil { kRepeat.set(d.integer(forKey: "krepeat"), notify: false) }
+        if d.object(forKey: "hdur") != nil { hDur.set(d.integer(forKey: "hdur"), notify: false) }
+        if d.object(forKey: "hpause") != nil { hPause.set(d.integer(forKey: "hpause"), notify: false) }
+        if d.object(forKey: "hrepeat") != nil { hRepeat.set(d.integer(forKey: "hrepeat"), notify: false) }
+        presetPopup.selectItem(at: 0)
+        updateKeyPanels()
+        applyKeyParams()
+        loadMacros()
+    }
+
+    func saveAll() {
+        let d = UserDefaults.standard
+        d.set(cpsField.value, forKey: "cps")
+        d.set(delayField.value, forKey: "delay")
+        d.set(buttonPopup.indexOfSelectedItem, forKey: "button")
+        if let h = clickHot.value { d.set(h.serialize(), forKey: "clickhot") } else { d.removeObject(forKey: "clickhot") }
+        if let h = keysHot.value { d.set(h.serialize(), forKey: "keyshot") } else { d.removeObject(forKey: "keyshot") }
+        if let h = keyField.value { d.set(h.serialize(), forKey: "keykey") } else { d.removeObject(forKey: "keykey") }
+        d.set(modePopup.indexOfSelectedItem, forKey: "kmode")
+        d.set(kRate.value, forKey: "krate")
+        d.set(kDelay.value, forKey: "kdelay")
+        d.set(kDown.value, forKey: "kdown")
+        d.set(kRepeat.value, forKey: "krepeat")
+        d.set(hDur.value, forKey: "hdur")
+        d.set(hPause.value, forKey: "hpause")
+        d.set(hRepeat.value, forKey: "hrepeat")
+        saveMacros()
+    }
+
+    func saveMacros() {
+        var arr: [[String: Any]] = []
+        for m in macros {
+            var evs: [[Double]] = []
+            for e in m.events { evs.append([Double(e.t), Double(e.kind), Double(e.code), e.x, e.y]) }
+            arr.append([
+                "id": m.id,
+                "name": m.name,
+                "key": m.key?.serialize() ?? "",
+                "repeat": m.repeatCount,
+                "speed": m.speedPct,
+                "pos": m.usePos,
+                "events": evs,
+            ])
+        }
+        UserDefaults.standard.set(arr, forKey: "macros")
+    }
+
+    func loadMacros() {
+        macros = []
+        guard let arr = UserDefaults.standard.array(forKey: "macros") as? [[String: Any]] else { return }
+        for dict in arr {
+            let m = Macro()
+            m.id = dict["id"] as? String ?? UUID().uuidString
+            m.name = dict["name"] as? String ?? "Macro"
+            if let k = dict["key"] as? String, !k.isEmpty { m.key = Hotkey.parse(k) }
+            m.repeatCount = dict["repeat"] as? Int ?? 1
+            m.speedPct = dict["speed"] as? Int ?? 100
+            m.usePos = dict["pos"] as? Bool ?? true
+            if let evs = dict["events"] as? [[Double]] {
+                for v in evs where v.count == 5 {
+                    m.events.append(MacroEvent(t: Int(v[0]), kind: Int(v[1]), code: Int(v[2]), x: v[3], y: v[4]))
+                }
+            }
+            macros.append(m)
         }
     }
 }
-
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
