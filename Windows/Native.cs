@@ -131,6 +131,14 @@ namespace ARKworks
             SendInput(1, a, InputSize);
         }
 
+        public static void SendMoveDown(int btn, int dx)
+        {
+            INPUT[] a = new INPUT[2];
+            a[0].type = 0; a[0].u.mi.dx = dx; a[0].u.mi.dwFlags = 0x0001u;
+            a[1].type = 0; a[1].u.mi.dwFlags = btn == 2 ? 0x0008u : (btn == 3 ? 0x0020u : 0x0002u);
+            SendInput(2, a, InputSize);
+        }
+
         public static void SendMouse(int btn, bool down)
         {
             INPUT[] a = new INPUT[1];
