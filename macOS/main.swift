@@ -441,6 +441,7 @@ final class ClickerEngine {
     var endDelayMs = 0
     var limitMode = 0
     var limitValue: Int64 = 100
+    var actual = 0.0
     let session = Session()
 
     func start() {
@@ -472,9 +473,11 @@ final class ClickerEngine {
         var sent: Int64 = 0
         var lastPeriod = -1.0
         var wasActive = false
+        var rateStart = 0.0
+        var rateCount: Int64 = 0
 
         while true {
-            if !active { wasActive = false; overWindow = false; usleep(4000); continue }
+            if !active { wasActive = false; overWindow = false; actual = 0; usleep(4000); continue }
 
             let now = nowSec()
             let s = session.poll(now, startDelayMs, endDelayMs, limitMode, limitValue)
@@ -482,7 +485,10 @@ final class ClickerEngine {
             if s == 1 { wasActive = false; overWindow = false; usleep(2000); continue }
 
             let period = 1.0 / Double(max(1, cps))
-            if !wasActive || period != lastPeriod { start = now; sent = 0; lastPeriod = period; wasActive = true }
+            if !wasActive || period != lastPeriod {
+                start = now; sent = 0; lastPeriod = period; wasActive = true
+                rateStart = now; rateCount = 0; actual = 0
+            }
 
             let due = Int64((now - start) / period) + 1
             var n = due - sent
@@ -502,10 +508,19 @@ final class ClickerEngine {
                     if n > remain { n = remain }
                 }
                 if n > 0 {
-                    sendClicks(Int(n), period)
+                    let slack = start + Double(sent + 1) * period - nowSec()
+                    sendClicks(Int(n), slack)
                     sent += n
                     session.count += n
+                    rateCount += n
                 }
+            }
+
+            let after = nowSec()
+            if after - rateStart >= 1.0 {
+                actual = Double(rateCount) / (after - rateStart)
+                rateStart = after
+                rateCount = 0
             }
 
             let untilNext = start + Double(sent) * period - nowSec()
@@ -514,13 +529,13 @@ final class ClickerEngine {
         }
     }
 
-    private func sendClicks(_ n: Int, _ period: Double) {
+    private func sendClicks(_ n: Int, _ slack: Double) {
         let btn = buttonIndex == 1 ? 2 : (buttonIndex == 2 ? 3 : 1)
         let loc = cursorLocation()
         for _ in 0..<n {
             Input.mouse(btn, true, at: loc)
-            if n == 1 {
-                let end = nowSec() + min(0.001, period * 0.5)
+            if n == 1 && slack > 0.0004 {
+                let end = nowSec() + min(0.001, slack * 0.3)
                 while nowSec() < end {}
             }
             Input.mouse(btn, false, at: loc)
@@ -543,8 +558,11 @@ final class KeyEngine {
     var limitMode = 0
     var limitValue: Int64 = 100
     var onFinished: (() -> Void)?
+    var actual = 0.0
     let session = Session()
     private var held = -1
+    private var rateStart = 0.0
+    private var rateCount: Int64 = 0
 
     func start() {
         let t = Thread { [unowned self] in self.loop() }
@@ -558,7 +576,7 @@ final class KeyEngine {
     }
 
     func setActive(_ on: Bool) {
-        if on { session.reset() }
+        if on { session.reset(); actual = 0; rateStart = 0; rateCount = 0 }
         active = on
         if !on { paused = false; session.phase = 0 }
     }
@@ -634,6 +652,10 @@ final class KeyEngine {
             if holdSec > 0 { ok = waitUntil(nowSec() + holdSec) }
             up(code)
             session.count += 1
+            let t = nowSec()
+            if rateStart == 0 { rateStart = t }
+            rateCount += 1
+            if t - rateStart >= 1.0 { actual = Double(rateCount) / (t - rateStart); rateStart = t; rateCount = 0 }
             if !ok { return }
             k += 1
         }
@@ -1662,11 +1684,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         var parts: [String] = []
         if clicker.active {
             parts.append(phaseText("Clicker", clicker.session.phase, clicker.session.remaining(),
-                                   clicker.overWindow ? "paused" : "\(clicker.cps)/s"))
+                                   clicker.overWindow ? "paused" : rateText(clicker.cps, clicker.actual)))
         }
         if keys.active {
             parts.append(phaseText("Keys", keys.session.phase, keys.session.remaining(),
-                                   keys.paused ? "paused" : (keys.mode == 0 ? "\(keys.cps)/s" : "holding")))
+                                   keys.paused ? "paused" : (keys.mode == 0 ? rateText(keys.cps, keys.actual) : "holding")))
         }
         if player.running {
             let nm = macros.first(where: { $0.id == player.currentId })?.name ?? "Macro"
@@ -1679,6 +1701,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
             statusLabel.textColor = .systemGreen
             statusLabel.stringValue = parts.joined(separator: "  |  ")
         }
+    }
+
+    func rateText(_ set: Int, _ actual: Double) -> String {
+        if actual > 0 && actual < Double(set) * 0.9 { return String(format: "%.0f", actual) + " of \(set)/s (slow input)" }
+        return "\(set)/s"
     }
 
     func phaseText(_ name: String, _ phase: Int, _ remaining: Double, _ running: String) -> String {

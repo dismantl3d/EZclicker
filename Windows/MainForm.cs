@@ -637,9 +637,9 @@ namespace ARKworks
 
             List<string> parts = new List<string>();
             if (Clicker.Active)
-                parts.Add(PhaseText("Clicker", Clicker.Phase, Clicker.Remaining, Clicker.OverWindow ? "paused" : Clicker.Cps + "/s"));
+                parts.Add(PhaseText("Clicker", Clicker.Phase, Clicker.Remaining, Clicker.OverWindow ? "paused" : RateText(Clicker.Cps, Clicker.Actual)));
             if (KeyEngine.Active)
-                parts.Add(PhaseText("Keys", KeyEngine.Phase, KeyEngine.Remaining, KeyEngine.Paused ? "paused" : (KeyEngine.Mode == 0 ? KeyEngine.Cps + "/s" : "holding")));
+                parts.Add(PhaseText("Keys", KeyEngine.Phase, KeyEngine.Remaining, KeyEngine.Paused ? "paused" : (KeyEngine.Mode == 0 ? RateText(KeyEngine.Cps, KeyEngine.Actual) : "holding")));
             if (MacroPlayer.Running)
             {
                 string nm = "Macro";
@@ -656,6 +656,12 @@ namespace ARKworks
                 statusLabel.ForeColor = Color.DarkGreen;
                 statusLabel.Text = string.Join("  |  ", parts.ToArray());
             }
+        }
+
+        static string RateText(int set, double actual)
+        {
+            if (actual > 0 && actual < set * 0.9) return actual.ToString("0") + " of " + set + "/s (slow input)";
+            return set + "/s";
         }
 
         static string PhaseText(string name, int phase, double remaining, string running)

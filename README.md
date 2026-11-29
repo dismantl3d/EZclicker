@@ -25,6 +25,8 @@ EZclicker is an easy-to-download and easy-to-use auto clicker!
 
 Clicks pause while your cursor is over the EZclicker window.
 
+**Seeing less CPS than you set?** The status bar shows the rate Windows/macOS is really delivering. If it says something like `83 of 150/s (slow input)`, another program is slowing down input system-wide (mouse drivers and utilities, overlays, screen recorders, some antivirus). Every click has to pass through those programs one by one, so closing them is the only fix. EZclicker itself sends exactly what you set.
+
 #### Duration and delays (Clicker and Keys tabs)
 - **Stop after:** choose *Never*, a number of clicks (or presses on the Keys tab), or a number of seconds, and the program stops by itself when it's reached.
 - **Start delay (ms):** how long to wait after you press Start before it begins. Default is 0.

@@ -76,6 +76,7 @@ namespace ARKworks
         public static volatile int EndDelayMs;
         public static volatile int LimitMode;
         public static long LimitValue = 100;
+        public static double Actual;
 
         static readonly Session session = new Session();
         static readonly ManualResetEvent gate = new ManualResetEvent(false);
@@ -123,10 +124,12 @@ namespace ARKworks
             long sent = 0;
             double lastPeriod = -1;
             bool wasActive = false;
+            double rateStart = 0;
+            long rateCount = 0;
 
             while (!quit)
             {
-                if (!Active) { wasActive = false; gate.WaitOne(); continue; }
+                if (!Active) { wasActive = false; Actual = 0; gate.WaitOne(); continue; }
 
                 double now = Timing.Now();
                 int s = session.Poll(now, StartDelayMs, EndDelayMs, LimitMode, LimitValue);
@@ -134,7 +137,11 @@ namespace ARKworks
                 if (s == 1) { wasActive = false; OverWindow = false; Thread.Sleep(2); continue; }
 
                 double period = 1.0 / Math.Max(1, Cps);
-                if (!wasActive || period != lastPeriod) { start = now; sent = 0; lastPeriod = period; wasActive = true; }
+                if (!wasActive || period != lastPeriod)
+                {
+                    start = now; sent = 0; lastPeriod = period; wasActive = true;
+                    rateStart = now; rateCount = 0; Actual = 0;
+                }
 
                 long due = (long)((now - start) / period) + 1;
                 long n = due - sent;
@@ -158,10 +165,20 @@ namespace ARKworks
                     }
                     if (n > 0)
                     {
-                        SendClicks((int)n, period);
+                        double slack = start + (sent + 1) * period - Timing.Now();
+                        SendClicks((int)n, slack);
                         sent += n;
                         session.Count += n;
+                        rateCount += n;
                     }
+                }
+
+                double after = Timing.Now();
+                if (after - rateStart >= 1.0)
+                {
+                    Actual = rateCount / (after - rateStart);
+                    rateStart = after;
+                    rateCount = 0;
                 }
 
                 double untilNext = start + sent * period - Timing.Now();
@@ -172,13 +189,13 @@ namespace ARKworks
             Native.timeEndPeriod(1);
         }
 
-        static void SendClicks(int n, double period)
+        static void SendClicks(int n, double slack)
         {
             int btn = ButtonIndex == 1 ? 2 : (ButtonIndex == 2 ? 3 : 1);
-            if (n == 1)
+            if (n == 1 && slack > 0.0004)
             {
                 Native.SendMouse(btn, true);
-                double end = Timing.Now() + Math.Min(0.001, period * 0.5);
+                double end = Timing.Now() + Math.Min(0.001, slack * 0.3);
                 while (Timing.Now() < end) { }
                 Native.SendMouse(btn, false);
                 return;
@@ -190,13 +207,10 @@ namespace ARKworks
                 case 3: down = 0x0020; up = 0x0040; break;
                 default: down = 0x0002; up = 0x0004; break;
             }
-            Native.INPUT[] inputs = new Native.INPUT[n * 2];
-            for (int i = 0; i < n; i++)
-            {
-                inputs[2 * i].type = 0; inputs[2 * i].u.mi.dwFlags = down;
-                inputs[2 * i + 1].type = 0; inputs[2 * i + 1].u.mi.dwFlags = up;
-            }
-            Native.SendInput((uint)inputs.Length, inputs, Native.InputSize);
+            Native.INPUT[] pair = new Native.INPUT[2];
+            pair[0].type = 0; pair[0].u.mi.dwFlags = down;
+            pair[1].type = 0; pair[1].u.mi.dwFlags = up;
+            for (int i = 0; i < n; i++) Native.SendInput(2, pair, Native.InputSize);
         }
     }
 
@@ -214,12 +228,15 @@ namespace ARKworks
         public static volatile int EndDelayMs;
         public static volatile int LimitMode;
         public static long LimitValue = 100;
+        public static double Actual;
         public static Action OnFinished;
 
         static readonly Session session = new Session();
         static readonly ManualResetEvent gate = new ManualResetEvent(false);
         static volatile bool quit;
         static volatile int held;
+        static double rateStart;
+        static long rateCount;
 
         public static int Phase { get { return session.Phase; } }
         public static double Remaining { get { return session.Remaining(); } }
@@ -243,7 +260,7 @@ namespace ARKworks
 
         public static void SetActive(bool on)
         {
-            if (on) session.Reset();
+            if (on) { session.Reset(); Actual = 0; rateStart = 0; rateCount = 0; }
             Active = on;
             if (on) gate.Set(); else { gate.Reset(); Paused = false; session.Phase = 0; }
         }
@@ -328,6 +345,10 @@ namespace ARKworks
                 if (holdSec > 0) ok = WaitUntil(Timing.Now() + holdSec);
                 Up(vk);
                 session.Count++;
+                double t = Timing.Now();
+                if (rateStart == 0) rateStart = t;
+                rateCount++;
+                if (t - rateStart >= 1.0) { Actual = rateCount / (t - rateStart); rateStart = t; rateCount = 0; }
                 if (!ok) return;
                 k++;
             }
