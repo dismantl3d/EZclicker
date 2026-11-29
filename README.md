@@ -2,13 +2,15 @@
 EZclicker is an easy-to-download and easy-to-use auto clicker!
 
 ### Features
-**Custom CPS** - Set your own CPS in the range of 1-999 CPS!  
-**Hotkey and Hotbutton** - Use your mouse-buttons and keys to use as a hotkey! (Even includes the side mouse buttons)  
-**Emergency Escape** - Double-click `esc` to instantly stop the program  
-**Macros** - Record your keys and mouse buttons, then replay them with a hotkey  
-**Keys** - Auto-press or auto-hold any key, with adjustable rate, delays and hold time  
-**Multi-OS Compatibility** - Supports MacOS and Windows  
-**Easy To Download** - Get started in less than 5 minutes!
+| Feature | Description |
+| --- | --- |
+| **Custom CPS** | Set your own CPS in the range of 1-999 CPS! |
+| **Hotkey and Hotbutton** | Use your mouse-buttons and keys to use as a hotkey! (Even includes the side mouse buttons) |
+| **Emergency Escape** | Double-click `esc` to instantly stop the program |
+| **Macros** | Record your keys and mouse buttons, then replay them with a hotkey |
+| **Keys** | Auto-press or auto-hold any key, with adjustable rate, delays and hold time |
+| **Multi-OS Compatibility** | Supports MacOS and Windows |
+| **Easy To Download** | Get started in less than 5 minutes! |
 
 ### How To Download
 **Windows:** Download `Windows/AutoClicker.exe` and double-click it. No install needed.
