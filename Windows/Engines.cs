@@ -89,7 +89,7 @@ namespace ARKworks
         {
             Thread t = new Thread(Loop);
             t.IsBackground = true;
-            t.Priority = ThreadPriority.AboveNormal;
+            t.Priority = ThreadPriority.Normal;
             t.Start();
         }
 
@@ -157,7 +157,7 @@ namespace ARKworks
 
                 if (n > 0)
                 {
-                    if (n > 64) { sent = due - 64; n = 64; }
+                    if (n > 8) { sent = due - 8; n = 8; }
                     if (session.EndAt == 0 && LimitMode == 1)
                     {
                         long remain = LimitValue - session.Count;
@@ -182,9 +182,8 @@ namespace ARKworks
                 }
 
                 double untilNext = start + sent * period - Timing.Now();
-                if (untilNext > 0.003) Thread.Sleep(1);
-                else if (untilNext > 0) Thread.SpinWait(200);
-                else Thread.Yield();
+                if (untilNext > 0) Thread.Sleep(1);
+                else Thread.Sleep(0);
             }
             Native.timeEndPeriod(1);
         }
@@ -192,14 +191,6 @@ namespace ARKworks
         static void SendClicks(int n, double slack)
         {
             int btn = ButtonIndex == 1 ? 2 : (ButtonIndex == 2 ? 3 : 1);
-            if (n == 1 && slack > 0.0004)
-            {
-                Native.SendMouse(btn, true);
-                double end = Timing.Now() + Math.Min(0.001, slack * 0.3);
-                while (Timing.Now() < end) { }
-                Native.SendMouse(btn, false);
-                return;
-            }
             uint down, up;
             switch (btn)
             {
@@ -207,14 +198,17 @@ namespace ARKworks
                 case 3: down = 0x0020; up = 0x0040; break;
                 default: down = 0x0002; up = 0x0004; break;
             }
-            int ax, ay;
-            Native.CursorAbs(out ax, out ay);
-            Native.INPUT[] pair = new Native.INPUT[2];
-            pair[0].type = 0; pair[0].u.mi.dwFlags = down | 0xC001u;
-            pair[1].type = 0; pair[1].u.mi.dwFlags = up | 0xC001u;
-            pair[0].u.mi.dx = ax; pair[0].u.mi.dy = ay;
-            pair[1].u.mi.dx = ax; pair[1].u.mi.dy = ay;
-            for (int i = 0; i < n; i++) Native.SendInput(2, pair, Native.InputSize);
+            Native.INPUT[] trio = new Native.INPUT[3];
+            for (int i = 0; i < n; i++)
+            {
+                int ax, ay;
+                Native.NextJitter(out ax, out ay);
+                trio[0].type = 0; trio[0].u.mi.dwFlags = 0xC001u;
+                trio[1].type = 0; trio[1].u.mi.dwFlags = down | 0xC001u;
+                trio[2].type = 0; trio[2].u.mi.dwFlags = up | 0xC001u;
+                for (int j = 0; j < 3; j++) { trio[j].u.mi.dx = ax; trio[j].u.mi.dy = ay; }
+                Native.SendInput(3, trio, Native.InputSize);
+            }
         }
     }
 
