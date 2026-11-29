@@ -131,10 +131,27 @@ namespace ARKworks
             SendInput(1, a, InputSize);
         }
 
+        [DllImport("user32.dll")]
+        static extern int GetSystemMetrics(int index);
+
+        public static void CursorAbs(out int ax, out int ay)
+        {
+            POINT p;
+            ax = 0; ay = 0;
+            if (!GetCursorPos(out p)) return;
+            int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77);
+            int vw = Math.Max(2, GetSystemMetrics(78)), vh = Math.Max(2, GetSystemMetrics(79));
+            ax = (int)(((long)(p.X - vx) * 65535 + (vw - 1) / 2) / (vw - 1));
+            ay = (int)(((long)(p.Y - vy) * 65535 + (vh - 1) / 2) / (vh - 1));
+        }
+
         public static void SendMouse(int btn, bool down)
         {
             INPUT[] a = new INPUT[1];
             a[0].type = 0;
+            int ax, ay;
+            CursorAbs(out ax, out ay);
+            a[0].u.mi.dx = ax; a[0].u.mi.dy = ay;
             uint flags;
             switch (btn)
             {
@@ -144,7 +161,7 @@ namespace ARKworks
                 case 4: flags = down ? 0x0080u : 0x0100u; a[0].u.mi.mouseData = 1; break;
                 default: flags = down ? 0x0080u : 0x0100u; a[0].u.mi.mouseData = 2; break;
             }
-            a[0].u.mi.dwFlags = flags;
+            a[0].u.mi.dwFlags = flags | 0xC001u;
             SendInput(1, a, InputSize);
         }
     }

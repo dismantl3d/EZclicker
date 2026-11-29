@@ -207,9 +207,13 @@ namespace ARKworks
                 case 3: down = 0x0020; up = 0x0040; break;
                 default: down = 0x0002; up = 0x0004; break;
             }
+            int ax, ay;
+            Native.CursorAbs(out ax, out ay);
             Native.INPUT[] pair = new Native.INPUT[2];
-            pair[0].type = 0; pair[0].u.mi.dwFlags = down;
-            pair[1].type = 0; pair[1].u.mi.dwFlags = up;
+            pair[0].type = 0; pair[0].u.mi.dwFlags = down | 0xC001u;
+            pair[1].type = 0; pair[1].u.mi.dwFlags = up | 0xC001u;
+            pair[0].u.mi.dx = ax; pair[0].u.mi.dy = ay;
+            pair[1].u.mi.dx = ax; pair[1].u.mi.dy = ay;
             for (int i = 0; i < n; i++) Native.SendInput(2, pair, Native.InputSize);
         }
     }
