@@ -604,9 +604,9 @@ namespace ARKworks
 
             List<string> parts = new List<string>();
             if (Clicker.Active)
-                parts.Add(Clicker.OverWindow ? "Clicker paused" : "Clicker " + Clicker.Cps + "/s");
+                parts.Add(Clicker.OverWindow ? "Clicker paused" : "Clicker " + Clicker.EffectiveCps.ToString("0.#") + "/s");
             if (KeyEngine.Active)
-                parts.Add(KeyEngine.Paused ? "Keys paused" : "Keys running");
+                parts.Add(KeyEngine.Paused ? "Keys paused" : (KeyEngine.Mode == 0 ? "Keys " + KeyEngine.EffectiveCps.ToString("0.#") + "/s" : "Keys holding"));
             if (MacroPlayer.Running)
             {
                 string nm = "Macro";

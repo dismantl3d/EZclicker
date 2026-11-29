@@ -392,6 +392,8 @@ final class ClickerEngine {
     var buttonIndex = 0
     var overWindow = false
 
+    var effectiveCps: Double { return 1.0 / (1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0) }
+
     func start() {
         let t = Thread { [unowned self] in self.loop() }
         t.qualityOfService = .userInteractive
@@ -424,6 +426,7 @@ final class ClickerEngine {
 
             if n > 0 {
                 if n > 64 { sent = due - 64; n = 64 }
+                if delayMs > 0 && n > 1 { sent = due - 1; n = 1 }
                 sendClicks(Int(n))
                 sent += n
             }
@@ -440,8 +443,12 @@ final class ClickerEngine {
         for _ in 0..<n {
             Input.mouse(btn, true, at: loc)
             if n == 1 {
-                let end = nowSec() + 0.0003
-                while nowSec() < end {}
+                let end = nowSec() + max(0.0003, Double(delayMs) / 1000.0)
+                while true {
+                    let r = end - nowSec()
+                    if r <= 0 || !active { break }
+                    if r > 0.003 { usleep(1000) }
+                }
             }
             Input.mouse(btn, false, at: loc)
         }
@@ -462,6 +469,10 @@ final class KeyEngine {
     var pauseMs = 100
     var onFinished: (() -> Void)?
     private var held = -1
+
+    var effectiveCps: Double {
+        return 1.0 / (1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0 + Double(downMs) / 1000.0)
+    }
 
     func start() {
         let t = Thread { [unowned self] in self.loop() }
@@ -509,7 +520,7 @@ final class KeyEngine {
         var start = 0.0
         var k: Int64 = 0
         while active {
-            let p = 1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0
+            let p = 1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0 + Double(downMs) / 1000.0
             if p != period { period = p; start = nowSec(); k = 0 }
             if !waitUntil(start + Double(k) * period) { return }
             down(code)
@@ -1485,8 +1496,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         }
 
         var parts: [String] = []
-        if clicker.active { parts.append(clicker.overWindow ? "Clicker paused" : "Clicker \(clicker.cps)/s") }
-        if keys.active { parts.append(keys.paused ? "Keys paused" : "Keys running") }
+        if clicker.active { parts.append(clicker.overWindow ? "Clicker paused" : "Clicker " + String(format: "%.1f", clicker.effectiveCps) + "/s") }
+        if keys.active {
+            parts.append(keys.paused ? "Keys paused" : (keys.mode == 0 ? "Keys " + String(format: "%.1f", keys.effectiveCps) + "/s" : "Keys holding"))
+        }
         if player.running {
             let nm = macros.first(where: { $0.id == player.currentId })?.name ?? "Macro"
             parts.append(player.waiting ? "Macro waiting (switch windows)" : nm + " playing")

@@ -69,6 +69,7 @@ namespace ARKworks
                 if (n > 0)
                 {
                     if (n > 64) { sent = due - 64; n = 64; }
+                    if (DelayMs > 0 && n > 1) { sent = due - 1; n = 1; }
                     SendClicks((int)n);
                     sent += n;
                 }
@@ -81,14 +82,29 @@ namespace ARKworks
             Native.timeEndPeriod(1);
         }
 
+        public static double EffectiveCps
+        {
+            get { return 1.0 / (1.0 / Math.Max(1, Cps) + DelayMs / 1000.0); }
+        }
+
+        static void HoldFor(double seconds)
+        {
+            double end = Timing.Now() + seconds;
+            while (true)
+            {
+                double r = end - Timing.Now();
+                if (r <= 0 || !Active) return;
+                if (r > 0.003) Thread.Sleep(1);
+            }
+        }
+
         static void SendClicks(int n)
         {
             int btn = ButtonIndex == 1 ? 2 : (ButtonIndex == 2 ? 3 : 1);
             if (n == 1)
             {
                 Native.SendMouse(btn, true);
-                double end = Timing.Now() + 0.0003;
-                while (Timing.Now() < end) { }
+                HoldFor(Math.Max(0.0003, DelayMs / 1000.0));
                 Native.SendMouse(btn, false);
                 return;
             }
@@ -150,6 +166,11 @@ namespace ARKworks
             if (on) gate.Set(); else { gate.Reset(); Paused = false; }
         }
 
+        public static double EffectiveCps
+        {
+            get { return 1.0 / (1.0 / Math.Max(1, Cps) + DelayMs / 1000.0 + DownMs / 1000.0); }
+        }
+
         static void Finish()
         {
             Active = false;
@@ -195,7 +216,7 @@ namespace ARKworks
             long k = 0;
             while (Active && !quit)
             {
-                double p = 1.0 / Math.Max(1, Cps) + DelayMs / 1000.0;
+                double p = 1.0 / Math.Max(1, Cps) + DelayMs / 1000.0 + DownMs / 1000.0;
                 if (p != period) { period = p; start = Timing.Now(); k = 0; }
                 if (!WaitUntil(start + k * period)) return;
                 Down(vk);

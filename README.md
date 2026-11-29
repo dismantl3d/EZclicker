@@ -19,7 +19,7 @@ EZclicker is an easy-to-download and easy-to-use auto clicker!
 
 ### How To Use
 1. Click the hotkey box, then press a key, a key combo (Ctrl/Shift/Alt + key), or a mouse button. It binds without starting the clicker.
-2. Set your clicks per second (1-999), and optionally a delay or the BedWars preset (150 CPS).
+2. Set your clicks per second (1-999), and optionally a delay or the BedWars preset (150 CPS). The delay is how long each click is held down, and it also slows the rate (the status bar shows the real clicks per second). Raise it if a game is missing clicks.
 3. Press your hotkey, or the Start/Stop buttons, to begin and end clicking.
 4. Use the Master switch to turn everything off, or double-click `esc` to stop instantly.
 
