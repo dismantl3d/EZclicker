@@ -1,0 +1,341 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+
+namespace ARKworks
+{
+    static class Timing
+    {
+        static readonly double F = Stopwatch.Frequency;
+        public static double Now() { return Stopwatch.GetTimestamp() / F; }
+    }
+
+    static class Clicker
+    {
+        public static volatile bool Active;
+        public static volatile int Cps = 10;
+        public static volatile int DelayMs;
+        public static volatile int ButtonIndex;
+        public static volatile bool OverWindow;
+
+        static readonly ManualResetEvent gate = new ManualResetEvent(false);
+        static volatile bool quit;
+
+        public static void Start()
+        {
+            Thread t = new Thread(Loop);
+            t.IsBackground = true;
+            t.Priority = ThreadPriority.AboveNormal;
+            t.Start();
+        }
+
+        public static void Shutdown() { quit = true; gate.Set(); }
+
+        public static void SetActive(bool on)
+        {
+            Active = on;
+            if (on) gate.Set(); else { gate.Reset(); OverWindow = false; }
+        }
+
+        static void Loop()
+        {
+            Native.timeBeginPeriod(1);
+            double start = 0;
+            long sent = 0;
+            double lastPeriod = -1;
+            bool wasActive = false;
+
+            while (!quit)
+            {
+                if (!Active) { wasActive = false; gate.WaitOne(); continue; }
+
+                double now = Timing.Now();
+                double period = 1.0 / Cps + DelayMs / 1000.0;
+                if (!wasActive || period != lastPeriod) { start = now; sent = 0; lastPeriod = period; wasActive = true; }
+
+                long due = (long)((now - start) / period) + 1;
+                long n = due - sent;
+
+                if (Native.CursorInMainWindow())
+                {
+                    OverWindow = true;
+                    sent = due;
+                    Thread.Sleep(10);
+                    continue;
+                }
+                OverWindow = false;
+
+                if (n > 0)
+                {
+                    if (n > 64) { sent = due - 64; n = 64; }
+                    SendClicks((int)n);
+                    sent += n;
+                }
+
+                double untilNext = start + sent * period - Timing.Now();
+                if (untilNext > 0.003) Thread.Sleep(1);
+                else if (untilNext > 0) Thread.SpinWait(200);
+                else Thread.Yield();
+            }
+            Native.timeEndPeriod(1);
+        }
+
+        static void SendClicks(int n)
+        {
+            int btn = ButtonIndex == 1 ? 2 : (ButtonIndex == 2 ? 3 : 1);
+            if (n == 1)
+            {
+                Native.SendMouse(btn, true);
+                double end = Timing.Now() + 0.0003;
+                while (Timing.Now() < end) { }
+                Native.SendMouse(btn, false);
+                return;
+            }
+            uint down, up;
+            switch (btn)
+            {
+                case 2: down = 0x0008; up = 0x0010; break;
+                case 3: down = 0x0020; up = 0x0040; break;
+                default: down = 0x0002; up = 0x0004; break;
+            }
+            Native.INPUT[] inputs = new Native.INPUT[n * 2];
+            for (int i = 0; i < n; i++)
+            {
+                inputs[2 * i].type = 0; inputs[2 * i].u.mi.dwFlags = down;
+                inputs[2 * i + 1].type = 0; inputs[2 * i + 1].u.mi.dwFlags = up;
+            }
+            Native.SendInput((uint)inputs.Length, inputs, Native.InputSize);
+        }
+    }
+
+    static class KeyEngine
+    {
+        public static volatile bool Active;
+        public static volatile bool Paused;
+        public static volatile int Vk;
+        public static volatile int Mode;
+        public static volatile int Cps = 10;
+        public static volatile int DelayMs;
+        public static volatile int DownMs = 20;
+        public static volatile int Repeat;
+        public static volatile int HoldMs = 1000;
+        public static volatile int PauseMs = 100;
+        public static Action OnFinished;
+
+        static readonly ManualResetEvent gate = new ManualResetEvent(false);
+        static volatile bool quit;
+        static volatile int held;
+
+        public static void Start()
+        {
+            Thread t = new Thread(Loop);
+            t.IsBackground = true;
+            t.Priority = ThreadPriority.AboveNormal;
+            t.Start();
+        }
+
+        public static void Shutdown()
+        {
+            quit = true;
+            Active = false;
+            gate.Set();
+            int h = held;
+            if (h != 0) { Native.SendKey(h, false); held = 0; }
+        }
+
+        public static void SetActive(bool on)
+        {
+            Active = on;
+            if (on) gate.Set(); else { gate.Reset(); Paused = false; }
+        }
+
+        static void Finish()
+        {
+            Active = false;
+            gate.Reset();
+            Paused = false;
+            Action f = OnFinished;
+            if (f != null) f();
+        }
+
+        static void Down(int vk) { held = vk; Native.SendKey(vk, true); }
+        static void Up(int vk) { Native.SendKey(vk, false); held = 0; }
+
+        static bool WaitUntil(double target)
+        {
+            while (true)
+            {
+                if (!Active || quit) return false;
+                if (Native.ForegroundIsMain()) return false;
+                double r = target - Timing.Now();
+                if (r <= 0) return true;
+                if (r > 0.003) Thread.Sleep(1); else Thread.SpinWait(100);
+            }
+        }
+
+        static void Loop()
+        {
+            Native.timeBeginPeriod(1);
+            while (!quit)
+            {
+                if (!Active) { gate.WaitOne(); continue; }
+                if (Native.ForegroundIsMain()) { Paused = true; Thread.Sleep(20); continue; }
+                Paused = false;
+                int vk = Vk;
+                if (vk == 0) { Finish(); continue; }
+                if (Mode == 0) RunClick(vk); else RunHold(vk);
+            }
+            Native.timeEndPeriod(1);
+        }
+
+        static void RunClick(int vk)
+        {
+            double period = -1, start = 0;
+            long k = 0;
+            while (Active && !quit)
+            {
+                double p = 1.0 / Math.Max(1, Cps) + DelayMs / 1000.0;
+                if (p != period) { period = p; start = Timing.Now(); k = 0; }
+                if (!WaitUntil(start + k * period)) return;
+                Down(vk);
+                bool ok = true;
+                int down = DownMs;
+                if (down > 0) ok = WaitUntil(Timing.Now() + down / 1000.0);
+                Up(vk);
+                if (!ok) return;
+                k++;
+                int rep = Repeat;
+                if (rep > 0 && k >= rep) { Finish(); return; }
+            }
+        }
+
+        static void RunHold(int vk)
+        {
+            long k = 0;
+            while (Active && !quit)
+            {
+                Down(vk);
+                int hold = HoldMs;
+                bool ok = WaitUntil(Timing.Now() + (hold <= 0 ? 1e9 : hold / 1000.0));
+                Up(vk);
+                if (!ok) return;
+                k++;
+                int rep = Repeat;
+                if (rep > 0 && k >= rep) { Finish(); return; }
+                int pause = PauseMs;
+                if (pause > 0 && !WaitUntil(Timing.Now() + pause / 1000.0)) return;
+            }
+        }
+    }
+
+    static class MacroPlayer
+    {
+        public static volatile bool Running;
+        public static volatile bool Waiting;
+        public static volatile string CurrentId;
+        public static Action OnFinished;
+
+        static volatile bool stop;
+
+        public static void Play(Macro source)
+        {
+            if (Running) return;
+            Macro m = source.Clone();
+            Running = true;
+            Waiting = false;
+            stop = false;
+            CurrentId = m.Id;
+            Thread t = new Thread(delegate () { Run(m); });
+            t.IsBackground = true;
+            t.Priority = ThreadPriority.AboveNormal;
+            t.Start();
+        }
+
+        public static void Stop() { stop = true; }
+
+        static bool Until(double target)
+        {
+            while (true)
+            {
+                if (stop) return false;
+                double r = target - Timing.Now();
+                if (r <= 0) return true;
+                if (r > 0.003) Thread.Sleep(1); else Thread.SpinWait(100);
+            }
+        }
+
+        static void Run(Macro m)
+        {
+            HashSet<int> heldKeys = new HashSet<int>();
+            HashSet<int> heldBtns = new HashSet<int>();
+            HashSet<int> blockedKeys = new HashSet<int>();
+            HashSet<int> blockedBtns = new HashSet<int>();
+            Native.timeBeginPeriod(1);
+            try
+            {
+                Waiting = true;
+                while (!stop && Native.ForegroundIsMain()) Thread.Sleep(20);
+                Waiting = false;
+
+                int loops = 0;
+                while (!stop)
+                {
+                    double t0 = Timing.Now();
+                    double scale = 100.0 / Math.Max(10, m.SpeedPct);
+                    foreach (MacroEvent e in m.Events)
+                    {
+                        if (!Until(t0 + e.T / 1000.0 * scale)) break;
+                        Exec(m, e, heldKeys, heldBtns, blockedKeys, blockedBtns);
+                    }
+                    loops++;
+                    if (m.Repeat != 0 && loops >= m.Repeat) break;
+                    if (m.Events.Count == 0) break;
+                }
+            }
+            finally
+            {
+                foreach (int k in heldKeys) Native.SendKey(k, false);
+                foreach (int b in heldBtns) Native.SendMouse(b, false);
+                Native.timeEndPeriod(1);
+                Running = false;
+                Waiting = false;
+                CurrentId = null;
+                Action f = OnFinished;
+                if (f != null) f();
+            }
+        }
+
+        static void Exec(Macro m, MacroEvent e, HashSet<int> heldKeys, HashSet<int> heldBtns, HashSet<int> blockedKeys, HashSet<int> blockedBtns)
+        {
+            if (e.Kind == 0)
+            {
+                if (Native.ForegroundIsMain()) { blockedKeys.Add(e.Code); return; }
+                Native.SendKey(e.Code, true);
+                heldKeys.Add(e.Code);
+            }
+            else if (e.Kind == 1)
+            {
+                if (blockedKeys.Remove(e.Code)) return;
+                Native.SendKey(e.Code, false);
+                heldKeys.Remove(e.Code);
+            }
+            else
+            {
+                if (m.UsePos) Native.SetCursorPos(e.X, e.Y);
+                if (e.Kind == 2)
+                {
+                    if (Native.CursorInMainWindow()) { blockedBtns.Add(e.Code); return; }
+                    Native.SendMouse(e.Code, true);
+                    heldBtns.Add(e.Code);
+                }
+                else
+                {
+                    if (blockedBtns.Remove(e.Code)) return;
+                    Native.SendMouse(e.Code, false);
+                    heldBtns.Remove(e.Code);
+                }
+            }
+        }
+    }
+}
