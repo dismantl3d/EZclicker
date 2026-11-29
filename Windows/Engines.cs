@@ -191,23 +191,14 @@ namespace ARKworks
         static void SendClicks(int n, double slack)
         {
             int btn = ButtonIndex == 1 ? 2 : (ButtonIndex == 2 ? 3 : 1);
-            uint down, up;
-            switch (btn)
-            {
-                case 2: down = 0x0008; up = 0x0010; break;
-                case 3: down = 0x0020; up = 0x0040; break;
-                default: down = 0x0002; up = 0x0004; break;
-            }
-            Native.INPUT[] trio = new Native.INPUT[3];
+            double period = 1.0 / Math.Max(1, Cps);
+            int holdMs = (int)Math.Round(Math.Min(0.008, period * 0.45) * 1000.0);
+            if (n > 1) holdMs = 1;
             for (int i = 0; i < n; i++)
             {
-                int ax, ay;
-                Native.NextJitter(out ax, out ay);
-                trio[0].type = 0; trio[0].u.mi.dwFlags = 0xC001u;
-                trio[1].type = 0; trio[1].u.mi.dwFlags = down | 0xC001u;
-                trio[2].type = 0; trio[2].u.mi.dwFlags = up | 0xC001u;
-                for (int j = 0; j < 3; j++) { trio[j].u.mi.dx = ax; trio[j].u.mi.dy = ay; }
-                Native.SendInput(3, trio, Native.InputSize);
+                Native.SendMouse(btn, true);
+                if (holdMs > 0) Thread.Sleep(holdMs);
+                Native.SendMouse(btn, false);
             }
         }
     }

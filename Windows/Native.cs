@@ -131,83 +131,10 @@ namespace ARKworks
             SendInput(1, a, InputSize);
         }
 
-        [DllImport("user32.dll")]
-        static extern int GetSystemMetrics(int index);
-
-        static void ToAbs(int x, int y, out int ax, out int ay)
-        {
-            int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77);
-            int vw = Math.Max(2, GetSystemMetrics(78)), vh = Math.Max(2, GetSystemMetrics(79));
-            ax = (int)(((long)(x - vx) * 65535 + (vw - 1) / 2) / (vw - 1));
-            ay = (int)(((long)(y - vy) * 65535 + (vh - 1) / 2) / (vh - 1));
-        }
-
-        public static void CursorAbs(out int ax, out int ay)
-        {
-            POINT p;
-            ax = 0; ay = 0;
-            if (!GetCursorPos(out p)) return;
-            ToAbs(p.X, p.Y, out ax, out ay);
-        }
-
-        static bool jHave;
-        static int jBaseX, jBaseY, jTX, jTY;
-
-        public static void NextJitter(out int ax, out int ay)
-        {
-            POINT p;
-            ax = 0; ay = 0;
-            if (!GetCursorPos(out p)) return;
-            int right = GetSystemMetrics(76) + GetSystemMetrics(78) - 1;
-            if (!(jHave && Math.Abs(p.X - jTX) <= 2 && Math.Abs(p.Y - jTY) <= 2))
-            {
-                jBaseX = p.X; jBaseY = p.Y;
-                jTX = p.X + 1 > right ? p.X - 1 : p.X + 1;
-            }
-            else if (jTX == jBaseX)
-            {
-                jTX = jBaseX + 1 > right ? jBaseX - 1 : jBaseX + 1;
-            }
-            else
-            {
-                jTX = jBaseX;
-            }
-            jTY = jBaseY;
-            jHave = true;
-            ToAbs(jTX, jTY, out ax, out ay);
-        }
-
-        public static void SendMouseMoveDown(int btn)
-        {
-            int ax, ay;
-            NextJitter(out ax, out ay);
-            INPUT[] a = new INPUT[2];
-            a[0].type = 0; a[0].u.mi.dx = ax; a[0].u.mi.dy = ay; a[0].u.mi.dwFlags = 0xC001u;
-            a[1].type = 0; a[1].u.mi.dx = ax; a[1].u.mi.dy = ay;
-            a[1].u.mi.dwFlags = DownFlag(btn) | 0xC001u;
-            SendInput(2, a, InputSize);
-        }
-
-        public static void SendMouseUpOnly(int btn)
-        {
-            INPUT[] a = new INPUT[1];
-            a[0].type = 0;
-            a[0].u.mi.dwFlags = btn == 2 ? 0x0010u : (btn == 3 ? 0x0040u : 0x0004u);
-            SendInput(1, a, InputSize);
-        }
-
-        public static uint DownFlag(int btn)
-        {
-            return btn == 2 ? 0x0008u : (btn == 3 ? 0x0020u : 0x0002u);
-        }
-
         public static void SendMouse(int btn, bool down)
         {
             INPUT[] a = new INPUT[1];
             a[0].type = 0;
-            int ax, ay;
-            CursorAbs(out ax, out ay);
-            a[0].u.mi.dx = ax; a[0].u.mi.dy = ay;
             uint flags;
             switch (btn)
             {
@@ -217,7 +144,7 @@ namespace ARKworks
                 case 4: flags = down ? 0x0080u : 0x0100u; a[0].u.mi.mouseData = 1; break;
                 default: flags = down ? 0x0080u : 0x0100u; a[0].u.mi.mouseData = 2; break;
             }
-            a[0].u.mi.dwFlags = flags | 0xC001u;
+            a[0].u.mi.dwFlags = flags;
             SendInput(1, a, InputSize);
         }
     }
