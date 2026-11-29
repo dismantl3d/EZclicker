@@ -384,20 +384,87 @@ func tapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refc
     return core.handle(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
 }
 
+final class Session {
+    var initDone = false
+    var stopRequested = false
+    var phase = 0
+    var startAt = 0.0
+    var endAt = 0.0
+    var count: Int64 = 0
+
+    func reset() {
+        initDone = false
+        stopRequested = false
+        phase = 0
+        endAt = 0
+    }
+
+    func poll(_ now: Double, _ startDelayMs: Int, _ endDelayMs: Int, _ limitMode: Int, _ limitValue: Int64) -> Int {
+        if !initDone {
+            initDone = true
+            startAt = now + Double(startDelayMs) / 1000.0
+            endAt = 0
+            count = 0
+        }
+        if now < startAt {
+            if stopRequested { return 2 }
+            phase = 1
+            return 1
+        }
+        if endAt == 0 {
+            let limit = (limitMode == 1 && count >= limitValue) || (limitMode == 2 && now - startAt >= Double(limitValue))
+            if limit || stopRequested { endAt = now + Double(endDelayMs) / 1000.0 }
+        }
+        if endAt != 0 {
+            phase = 2
+            return now >= endAt ? 2 : 0
+        }
+        phase = 0
+        return 0
+    }
+
+    func remaining() -> Double {
+        let now = nowSec()
+        if phase == 1 { return max(0, startAt - now) }
+        if phase == 2 { return max(0, endAt - now) }
+        return 0
+    }
+}
+
 final class ClickerEngine {
     static let shared = ClickerEngine()
     var active = false
     var cps = 10
-    var delayMs = 0
     var buttonIndex = 0
     var overWindow = false
-
-    var effectiveCps: Double { return 1.0 / (1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0) }
+    var startDelayMs = 0
+    var endDelayMs = 0
+    var limitMode = 0
+    var limitValue: Int64 = 100
+    let session = Session()
 
     func start() {
         let t = Thread { [unowned self] in self.loop() }
         t.qualityOfService = .userInteractive
         t.start()
+    }
+
+    func setActive(_ on: Bool) {
+        if on { session.reset() }
+        active = on
+        if !on { session.phase = 0 }
+    }
+
+    func requestStop() {
+        if !active { return }
+        if session.phase == 1 || session.stopRequested || endDelayMs <= 0 { setActive(false); return }
+        session.stopRequested = true
+    }
+
+    private func finish() {
+        active = false
+        overWindow = false
+        session.phase = 0
     }
 
     private func loop() {
@@ -410,7 +477,11 @@ final class ClickerEngine {
             if !active { wasActive = false; overWindow = false; usleep(4000); continue }
 
             let now = nowSec()
-            let period = 1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0
+            let s = session.poll(now, startDelayMs, endDelayMs, limitMode, limitValue)
+            if s == 2 { finish(); continue }
+            if s == 1 { wasActive = false; overWindow = false; usleep(2000); continue }
+
+            let period = 1.0 / Double(max(1, cps))
             if !wasActive || period != lastPeriod { start = now; sent = 0; lastPeriod = period; wasActive = true }
 
             let due = Int64((now - start) / period) + 1
@@ -426,9 +497,15 @@ final class ClickerEngine {
 
             if n > 0 {
                 if n > 64 { sent = due - 64; n = 64 }
-                if delayMs > 0 && n > 1 { sent = due - 1; n = 1 }
-                sendClicks(Int(n))
-                sent += n
+                if session.endAt == 0 && limitMode == 1 {
+                    let remain = limitValue - session.count
+                    if n > remain { n = remain }
+                }
+                if n > 0 {
+                    sendClicks(Int(n), period)
+                    sent += n
+                    session.count += n
+                }
             }
 
             let untilNext = start + Double(sent) * period - nowSec()
@@ -437,18 +514,14 @@ final class ClickerEngine {
         }
     }
 
-    private func sendClicks(_ n: Int) {
+    private func sendClicks(_ n: Int, _ period: Double) {
         let btn = buttonIndex == 1 ? 2 : (buttonIndex == 2 ? 3 : 1)
         let loc = cursorLocation()
         for _ in 0..<n {
             Input.mouse(btn, true, at: loc)
             if n == 1 {
-                let end = nowSec() + max(0.0003, Double(delayMs) / 1000.0)
-                while true {
-                    let r = end - nowSec()
-                    if r <= 0 || !active { break }
-                    if r > 0.003 { usleep(1000) }
-                }
+                let end = nowSec() + min(0.001, period * 0.5)
+                while nowSec() < end {}
             }
             Input.mouse(btn, false, at: loc)
         }
@@ -462,17 +535,16 @@ final class KeyEngine {
     var keyCode = -1
     var mode = 0
     var cps = 10
-    var delayMs = 0
     var downMs = 20
-    var repeatCount = 0
     var holdMs = 1000
     var pauseMs = 100
+    var startDelayMs = 0
+    var endDelayMs = 0
+    var limitMode = 0
+    var limitValue: Int64 = 100
     var onFinished: (() -> Void)?
+    let session = Session()
     private var held = -1
-
-    var effectiveCps: Double {
-        return 1.0 / (1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0 + Double(downMs) / 1000.0)
-    }
 
     func start() {
         let t = Thread { [unowned self] in self.loop() }
@@ -485,19 +557,37 @@ final class KeyEngine {
         if held >= 0 { Input.key(held, false, flags: []); held = -1 }
     }
 
+    func setActive(_ on: Bool) {
+        if on { session.reset() }
+        active = on
+        if !on { paused = false; session.phase = 0 }
+    }
+
+    func requestStop() {
+        if !active { return }
+        if session.phase == 1 || session.stopRequested || endDelayMs <= 0 { setActive(false); return }
+        session.stopRequested = true
+    }
+
     private func finish() {
         active = false
         paused = false
+        session.phase = 0
         DispatchQueue.main.async { self.onFinished?() }
     }
 
     private func down(_ code: Int) { held = code; Input.key(code, true, flags: []) }
     private func up(_ code: Int) { Input.key(code, false, flags: []); held = -1 }
 
+    private func pollSession() -> Int {
+        return session.poll(nowSec(), startDelayMs, endDelayMs, limitMode, limitValue)
+    }
+
     private func waitUntil(_ target: Double) -> Bool {
         while true {
             if !active { return false }
             if Core.shared.mainFocused { return false }
+            if pollSession() == 2 { finish(); return false }
             let r = target - nowSec()
             if r <= 0 { return true }
             if r > 0.003 { usleep(1000) }
@@ -507,7 +597,12 @@ final class KeyEngine {
     private func loop() {
         while true {
             if !active { usleep(4000); continue }
-            if Core.shared.mainFocused { paused = true; usleep(20000); continue }
+            if Core.shared.mainFocused {
+                paused = true
+                if pollSession() == 2 { finish(); continue }
+                usleep(20000)
+                continue
+            }
             paused = false
             let code = keyCode
             if code < 0 { finish(); continue }
@@ -520,28 +615,44 @@ final class KeyEngine {
         var start = 0.0
         var k: Int64 = 0
         while active {
-            let p = 1.0 / Double(max(1, cps)) + Double(delayMs) / 1000.0 + Double(downMs) / 1000.0
+            let s = pollSession()
+            if s == 2 { finish(); return }
+            if s == 1 {
+                period = -1
+                usleep(2000)
+                if Core.shared.mainFocused { return }
+                continue
+            }
+            let p = 1.0 / Double(max(1, cps))
             if p != period { period = p; start = nowSec(); k = 0 }
             if !waitUntil(start + Double(k) * period) { return }
+            if session.endAt == 0 && limitMode == 1 && session.count >= limitValue { continue }
+
             down(code)
+            let holdSec = min(Double(downMs) / 1000.0, period * 0.5)
             var ok = true
-            if downMs > 0 { ok = waitUntil(nowSec() + Double(downMs) / 1000.0) }
+            if holdSec > 0 { ok = waitUntil(nowSec() + holdSec) }
             up(code)
+            session.count += 1
             if !ok { return }
             k += 1
-            if repeatCount > 0 && k >= Int64(repeatCount) { finish(); return }
         }
     }
 
     private func runHold(_ code: Int) {
-        var k: Int64 = 0
         while active {
+            let s = pollSession()
+            if s == 2 { finish(); return }
+            if s == 1 {
+                usleep(2000)
+                if Core.shared.mainFocused { return }
+                continue
+            }
             down(code)
             let ok = waitUntil(nowSec() + (holdMs <= 0 ? 1e9 : Double(holdMs) / 1000.0))
             up(code)
+            session.count += 1
             if !ok { return }
-            k += 1
-            if repeatCount > 0 && k >= Int64(repeatCount) { finish(); return }
             if pauseMs > 0 && !waitUntil(nowSec() + Double(pauseMs) / 1000.0) { return }
         }
     }
@@ -688,7 +799,7 @@ final class NumField: NSObject, NSTextFieldDelegate {
     let field = NSTextField(string: "")
     let stepper = NSStepper()
     let minV: Int
-    let maxV: Int
+    var maxV: Int
     var onChange: (() -> Void)?
     private(set) var value: Int
 
@@ -721,6 +832,17 @@ final class NumField: NSObject, NSTextFieldDelegate {
     }
 
     @objc func stepped() { set(stepper.integerValue) }
+
+    func setMax(_ m: Int) {
+        maxV = m
+        stepper.maxValue = Double(m)
+        if value > m { set(m) }
+    }
+
+    func setEnabled(_ e: Bool) {
+        field.isEnabled = e
+        stepper.isEnabled = e
+    }
 
     func controlTextDidChange(_ obj: Notification) {
         if let v = Int(field.stringValue), v >= minV, v <= maxV {
@@ -897,7 +1019,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
 
     let clickHot = CaptureField(mode: 1)
     var cpsField = NumField(min: 1, max: 999, value: 10)
-    var delayField = NumField(min: 0, max: 5000, value: 0, step: 5)
+    let cLimitPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let cLimitVal = NumField(min: 1, max: 9999999, value: 100, step: 10)
+    let cStartDelay = NumField(min: 0, max: 99999, value: 0, step: 100)
+    let cEndDelay = NumField(min: 0, max: 99999, value: 0, step: 100)
     let presetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let buttonPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let startBtn = NSButton(title: "Start", target: nil, action: nil)
@@ -907,15 +1032,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     let keysHot = CaptureField(mode: 1)
     let keyField = CaptureField(mode: 2)
     let modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    let clickPanel = FlippedView(frame: NSRect(x: 12, y: 134, width: 310, height: 100))
-    let holdPanel = FlippedView(frame: NSRect(x: 12, y: 134, width: 310, height: 100))
+    let clickPanel = FlippedView(frame: NSRect(x: 12, y: 134, width: 310, height: 56))
+    let holdPanel = FlippedView(frame: NSRect(x: 12, y: 134, width: 310, height: 56))
     let kRate = NumField(min: 1, max: 999, value: 10)
-    let kDelay = NumField(min: 0, max: 60000, value: 0, step: 10)
     let kDown = NumField(min: 0, max: 60000, value: 20, step: 5)
-    let kRepeat = NumField(min: 0, max: 999999, value: 0)
     let hDur = NumField(min: 0, max: 3600000, value: 1000, step: 50)
     let hPause = NumField(min: 0, max: 60000, value: 100, step: 10)
-    let hRepeat = NumField(min: 0, max: 999999, value: 0)
+    let kLimitPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let kLimitVal = NumField(min: 1, max: 9999999, value: 100, step: 10)
+    let kStartDelay = NumField(min: 0, max: 99999, value: 0, step: 100)
+    let kEndDelay = NumField(min: 0, max: 99999, value: 0, step: 100)
     let kStart = NSButton(title: "Start", target: nil, action: nil)
     let kStop = NSButton(title: "Stop", target: nil, action: nil)
 
@@ -1074,14 +1200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         cpsField.place(p, x: 124, y: 67, w: 44)
         cpsField.onChange = { [weak self] in
             guard let s = self else { return }
-            s.clicker.cps = s.cpsField.value
-            if !s.applyingPreset { s.presetPopup.selectItem(at: 0) }
-        }
-        label("Delay (ms):", p, 196, 70)
-        delayField.place(p, x: 262, y: 67, w: 40)
-        delayField.onChange = { [weak self] in
-            guard let s = self else { return }
-            s.clicker.delayMs = s.delayField.value
+            s.applyClickerParams()
             if !s.applyingPreset { s.presetPopup.selectItem(at: 0) }
         }
 
@@ -1097,8 +1216,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         buttonPopup.action = #selector(buttonChanged)
         add(buttonPopup, to: p, 190, 134, 130, 26)
 
-        button(startBtn, p, 12, 176, 150, 36, #selector(startTapped))
-        button(stopBtn, p, 170, 176, 150, 36, #selector(stopTapped))
+        addRunRows(p, 174, "Clicks", cLimitPopup, cLimitVal, cStartDelay, cEndDelay) { [weak self] in
+            self?.updateLimit(self?.cLimitPopup, self?.cLimitVal)
+            self?.applyClickerParams()
+        }
+
+        button(startBtn, p, 12, 252, 150, 36, #selector(startTapped))
+        button(stopBtn, p, 170, 252, 150, 36, #selector(stopTapped))
+    }
+
+    func addRunRows(_ p: NSView, _ y: CGFloat, _ countWord: String, _ popup: NSPopUpButton, _ val: NumField,
+                    _ start: NumField, _ end: NumField, _ onChange: @escaping () -> Void) {
+        label("Stop after:", p, 12, y + 4)
+        popup.addItems(withTitles: ["Never", countWord, "Seconds"])
+        popup.target = self
+        popup.action = #selector(limitChanged)
+        add(popup, to: p, 124, y, 100, 26)
+        val.place(p, x: 232, y: y + 2, w: 66)
+        val.setEnabled(false)
+
+        label("Start delay (ms):", p, 12, y + 38)
+        start.place(p, x: 118, y: y + 36, w: 46)
+        label("End delay (ms):", p, 192, y + 38)
+        end.place(p, x: 270, y: y + 36, w: 36)
+
+        for f in [val, start, end] { f.onChange = onChange }
+    }
+
+    @objc func limitChanged() {
+        updateLimit(cLimitPopup, cLimitVal)
+        updateLimit(kLimitPopup, kLimitVal)
+        applyClickerParams()
+        applyKeyParams()
+    }
+
+    func updateLimit(_ popup: NSPopUpButton?, _ val: NumField?) {
+        guard let popup = popup, let val = val else { return }
+        val.setEnabled(popup.indexOfSelectedItem != 0)
+        val.setMax(popup.indexOfSelectedItem == 2 ? 86400 : 9999999)
+    }
+
+    func applyClickerParams() {
+        clicker.cps = cpsField.value
+        clicker.limitMode = cLimitPopup.indexOfSelectedItem
+        clicker.limitValue = Int64(cLimitVal.value)
+        clicker.startDelayMs = cStartDelay.value
+        clicker.endDelayMs = cEndDelay.value
     }
 
     func buildKeysPage(_ p: NSView) {
@@ -1121,28 +1284,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         p.addSubview(clickPanel)
         label("Presses/sec (1-999):", clickPanel, 0, 2)
         kRate.place(clickPanel, x: 210, y: 0, w: 56)
-        label("Delay between presses (ms):", clickPanel, 0, 28)
-        kDelay.place(clickPanel, x: 210, y: 26, w: 56)
-        label("Key down time (ms):", clickPanel, 0, 54)
-        kDown.place(clickPanel, x: 210, y: 52, w: 56)
-        label("Repeat (0 = until stopped):", clickPanel, 0, 80)
-        kRepeat.place(clickPanel, x: 210, y: 78, w: 56)
+        label("Key down time (ms):", clickPanel, 0, 30)
+        kDown.place(clickPanel, x: 210, y: 28, w: 56)
 
         p.addSubview(holdPanel)
         holdPanel.isHidden = true
         label("Hold duration (ms, 0 = until stopped):", holdPanel, 0, 2)
         hDur.place(holdPanel, x: 210, y: 0, w: 56)
-        label("Pause between holds (ms):", holdPanel, 0, 28)
-        hPause.place(holdPanel, x: 210, y: 26, w: 56)
-        label("Repeat (0 = until stopped):", holdPanel, 0, 54)
-        hRepeat.place(holdPanel, x: 210, y: 52, w: 56)
+        label("Pause between holds (ms):", holdPanel, 0, 30)
+        hPause.place(holdPanel, x: 210, y: 28, w: 56)
 
-        for f in [kRate, kDelay, kDown, kRepeat, hDur, hPause, hRepeat] {
+        for f in [kRate, kDown, hDur, hPause] {
             f.onChange = { [weak self] in self?.applyKeyParams() }
         }
 
-        button(kStart, p, 12, 244, 150, 36, #selector(startKeysTapped))
-        button(kStop, p, 170, 244, 150, 36, #selector(stopKeysTapped))
+        addRunRows(p, 196, "Presses", kLimitPopup, kLimitVal, kStartDelay, kEndDelay) { [weak self] in
+            self?.updateLimit(self?.kLimitPopup, self?.kLimitVal)
+            self?.applyKeyParams()
+        }
+
+        button(kStart, p, 12, 266, 150, 34, #selector(startKeysTapped))
+        button(kStop, p, 170, 266, 150, 34, #selector(stopKeysTapped))
     }
 
     func buildMacrosPage(_ p: NSView) {
@@ -1231,14 +1393,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     @objc func clearMacroHot() { CaptureField.cancelAll(); macroHot.set(nil) }
 
     @objc func startTapped() { setClicking(true) }
-    @objc func stopTapped() { setClicking(false) }
+    @objc func stopTapped() { clicker.requestStop(); refresh() }
     @objc func buttonChanged() { clicker.buttonIndex = buttonPopup.indexOfSelectedItem }
 
     @objc func presetChanged() {
         if presetPopup.indexOfSelectedItem == 1 {
             applyingPreset = true
             cpsField.set(150)
-            delayField.set(0)
             applyingPreset = false
         }
     }
@@ -1247,7 +1408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
 
     @objc func modeChanged() { updateKeyPanels(); applyKeyParams() }
     @objc func startKeysTapped() { startKeys() }
-    @objc func stopKeysTapped() { keys.active = false; refresh() }
+    @objc func stopKeysTapped() { keys.requestStop(); refresh() }
 
     func updateKeyPanels() {
         let click = modePopup.indexOfSelectedItem == 0
@@ -1259,11 +1420,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         keys.keyCode = keyField.value?.keyCode ?? -1
         keys.mode = modePopup.indexOfSelectedItem
         keys.cps = kRate.value
-        keys.delayMs = kDelay.value
         keys.downMs = kDown.value
         keys.holdMs = hDur.value
         keys.pauseMs = hPause.value
-        keys.repeatCount = modePopup.indexOfSelectedItem == 0 ? kRepeat.value : hRepeat.value
+        keys.limitMode = kLimitPopup.indexOfSelectedItem
+        keys.limitValue = Int64(kLimitVal.value)
+        keys.startDelayMs = kStartDelay.value
+        keys.endDelayMs = kEndDelay.value
     }
 
     func startKeys() {
@@ -1276,7 +1439,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
             return
         }
         applyKeyParams()
-        keys.active = true
+        keys.setActive(true)
         refresh()
     }
 
@@ -1289,9 +1452,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     }
 
     func handleHotkey(_ id: String) {
-        if id == "clicker" { setClicking(!clicker.active) }
-        else if id == "keys" {
-            if keys.active { keys.active = false; refresh() } else { startKeys() }
+        if id == "clicker" {
+            if clicker.active { clicker.requestStop(); refresh() } else { setClicking(true) }
+        } else if id == "keys" {
+            if keys.active { keys.requestStop(); refresh() } else { startKeys() }
         } else if id.hasPrefix("macro:") {
             let mid = String(id.dropFirst(6))
             if let m = macros.first(where: { $0.id == mid }) { togglePlay(m) }
@@ -1300,8 +1464,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
 
     func setClicking(_ on: Bool) {
         if on && !core.masterOn { return }
-        if on { emergency = false }
-        clicker.active = on
+        if on { emergency = false; applyClickerParams() }
+        clicker.setActive(on)
         refresh()
     }
 
@@ -1312,8 +1476,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     }
 
     func stopEverything() {
-        clicker.active = false
-        keys.active = false
+        clicker.setActive(false)
+        keys.setActive(false)
         player.stop()
     }
 
@@ -1496,9 +1660,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         }
 
         var parts: [String] = []
-        if clicker.active { parts.append(clicker.overWindow ? "Clicker paused" : "Clicker " + String(format: "%.1f", clicker.effectiveCps) + "/s") }
+        if clicker.active {
+            parts.append(phaseText("Clicker", clicker.session.phase, clicker.session.remaining(),
+                                   clicker.overWindow ? "paused" : "\(clicker.cps)/s"))
+        }
         if keys.active {
-            parts.append(keys.paused ? "Keys paused" : (keys.mode == 0 ? "Keys " + String(format: "%.1f", keys.effectiveCps) + "/s" : "Keys holding"))
+            parts.append(phaseText("Keys", keys.session.phase, keys.session.remaining(),
+                                   keys.paused ? "paused" : (keys.mode == 0 ? "\(keys.cps)/s" : "holding")))
         }
         if player.running {
             let nm = macros.first(where: { $0.id == player.currentId })?.name ?? "Macro"
@@ -1513,10 +1681,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         }
     }
 
+    func phaseText(_ name: String, _ phase: Int, _ remaining: Double, _ running: String) -> String {
+        if phase == 1 { return name + " starts in " + String(format: "%.1f", remaining) + "s" }
+        if phase == 2 { return name + " stops in " + String(format: "%.1f", remaining) + "s" }
+        return name + " " + running
+    }
+
     func loadAll() {
         let d = UserDefaults.standard
-        if d.object(forKey: "cps") != nil { cpsField.set(d.integer(forKey: "cps"), notify: false); clicker.cps = cpsField.value }
-        if d.object(forKey: "delay") != nil { delayField.set(d.integer(forKey: "delay"), notify: false); clicker.delayMs = delayField.value }
+        if d.object(forKey: "cps") != nil { cpsField.set(d.integer(forKey: "cps"), notify: false) }
+        let cm = d.integer(forKey: "climode")
+        if cm >= 0 && cm <= 2 { cLimitPopup.selectItem(at: cm) }
+        updateLimit(cLimitPopup, cLimitVal)
+        if d.object(forKey: "clival") != nil { cLimitVal.set(d.integer(forKey: "clival"), notify: false) }
+        if d.object(forKey: "cstart") != nil { cStartDelay.set(d.integer(forKey: "cstart"), notify: false) }
+        if d.object(forKey: "cend") != nil { cEndDelay.set(d.integer(forKey: "cend"), notify: false) }
         let b = d.integer(forKey: "button")
         if b >= 0 && b <= 2 { buttonPopup.selectItem(at: b); clicker.buttonIndex = b }
         if let s = d.string(forKey: "clickhot") { clickHot.set(Hotkey.parse(s)) }
@@ -1525,34 +1704,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         let mode = d.integer(forKey: "kmode")
         if mode == 0 || mode == 1 { modePopup.selectItem(at: mode) }
         if d.object(forKey: "krate") != nil { kRate.set(d.integer(forKey: "krate"), notify: false) }
-        if d.object(forKey: "kdelay") != nil { kDelay.set(d.integer(forKey: "kdelay"), notify: false) }
         if d.object(forKey: "kdown") != nil { kDown.set(d.integer(forKey: "kdown"), notify: false) }
-        if d.object(forKey: "krepeat") != nil { kRepeat.set(d.integer(forKey: "krepeat"), notify: false) }
         if d.object(forKey: "hdur") != nil { hDur.set(d.integer(forKey: "hdur"), notify: false) }
         if d.object(forKey: "hpause") != nil { hPause.set(d.integer(forKey: "hpause"), notify: false) }
-        if d.object(forKey: "hrepeat") != nil { hRepeat.set(d.integer(forKey: "hrepeat"), notify: false) }
+        let km = d.integer(forKey: "klimode")
+        if km >= 0 && km <= 2 { kLimitPopup.selectItem(at: km) }
+        updateLimit(kLimitPopup, kLimitVal)
+        if d.object(forKey: "klival") != nil { kLimitVal.set(d.integer(forKey: "klival"), notify: false) }
+        if d.object(forKey: "kstart") != nil { kStartDelay.set(d.integer(forKey: "kstart"), notify: false) }
+        if d.object(forKey: "kend") != nil { kEndDelay.set(d.integer(forKey: "kend"), notify: false) }
         presetPopup.selectItem(at: 0)
         updateKeyPanels()
         applyKeyParams()
+        applyClickerParams()
         loadMacros()
     }
 
     func saveAll() {
         let d = UserDefaults.standard
         d.set(cpsField.value, forKey: "cps")
-        d.set(delayField.value, forKey: "delay")
+        d.set(cLimitPopup.indexOfSelectedItem, forKey: "climode")
+        d.set(cLimitVal.value, forKey: "clival")
+        d.set(cStartDelay.value, forKey: "cstart")
+        d.set(cEndDelay.value, forKey: "cend")
         d.set(buttonPopup.indexOfSelectedItem, forKey: "button")
         if let h = clickHot.value { d.set(h.serialize(), forKey: "clickhot") } else { d.removeObject(forKey: "clickhot") }
         if let h = keysHot.value { d.set(h.serialize(), forKey: "keyshot") } else { d.removeObject(forKey: "keyshot") }
         if let h = keyField.value { d.set(h.serialize(), forKey: "keykey") } else { d.removeObject(forKey: "keykey") }
         d.set(modePopup.indexOfSelectedItem, forKey: "kmode")
         d.set(kRate.value, forKey: "krate")
-        d.set(kDelay.value, forKey: "kdelay")
         d.set(kDown.value, forKey: "kdown")
-        d.set(kRepeat.value, forKey: "krepeat")
         d.set(hDur.value, forKey: "hdur")
         d.set(hPause.value, forKey: "hpause")
-        d.set(hRepeat.value, forKey: "hrepeat")
+        d.set(kLimitPopup.indexOfSelectedItem, forKey: "klimode")
+        d.set(kLimitVal.value, forKey: "klival")
+        d.set(kStartDelay.value, forKey: "kstart")
+        d.set(kEndDelay.value, forKey: "kend")
         saveMacros()
     }
 

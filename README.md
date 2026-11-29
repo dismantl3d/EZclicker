@@ -19,11 +19,16 @@ EZclicker is an easy-to-download and easy-to-use auto clicker!
 
 ### How To Use
 1. Click the hotkey box, then press a key, a key combo (Ctrl/Shift/Alt + key), or a mouse button. It binds without starting the clicker.
-2. Set your clicks per second (1-999), and optionally a delay or the BedWars preset (150 CPS). The delay is how long each click is held down, and it also slows the rate (the status bar shows the real clicks per second). Raise it if a game is missing clicks.
+2. Set your clicks per second (1-999), or pick the BedWars preset (150 CPS).
 3. Press your hotkey, or the Start/Stop buttons, to begin and end clicking.
 4. Use the Master switch to turn everything off, or double-click `esc` to stop instantly.
 
 Clicks pause while your cursor is over the EZclicker window.
+
+#### Duration and delays (Clicker and Keys tabs)
+- **Stop after:** choose *Never*, a number of clicks (or presses on the Keys tab), or a number of seconds, and the program stops by itself when it's reached.
+- **Start delay (ms):** how long to wait after you press Start before it begins. Default is 0.
+- **End delay (ms):** how long it keeps going after you press Stop (or the limit is reached) before it actually stops. Default is 0. Double-click `esc` and the Master switch always stop instantly.
 
 #### Macros tab
 - Your macros are listed here. Hover a macro to get **Start** (green play), **Edit** (pencil) and **Delete** (red trash). Press **+** to create a new one.
@@ -33,8 +38,8 @@ Clicks pause while your cursor is over the EZclicker window.
 
 #### Keys tab
 - Pick a hotkey and the key you want to press.
-- **Click mode:** set presses per second, a delay between presses, how long each press is held, and how many times to repeat.
-- **Hold mode:** set how long to hold the key (0 = until you stop it), the pause between holds, and how many times to repeat.
+- **Click mode:** set presses per second and how long each press is held.
+- **Hold mode:** set how long to hold the key (0 = until you stop it) and the pause between holds.
 
 Macros and Keys stop with the same double-click `esc`, and also respect the Master switch. Input is not sent while the EZclicker window is focused, so switch to your target window first.
 

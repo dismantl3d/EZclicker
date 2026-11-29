@@ -12,15 +12,16 @@ namespace ARKworks
         TabPage tpClicker, tpMacros, tpKeys;
 
         CaptureBox clickHot;
-        NumericUpDown cpsBox, delayBox;
-        ComboBox buttonBox, presetBox;
+        NumericUpDown cpsBox, cLimitVal, cStartDelay, cEndDelay;
+        ComboBox buttonBox, presetBox, cLimitMode;
         Button startBtn, stopBtn;
         bool applyingPreset;
 
         CaptureBox keysHot, keyBox;
         ComboBox modeBox;
         Panel clickPanel, holdPanel;
-        NumericUpDown kRate, kDelay, kDown, kRepeat, hDur, hPause, hRepeat;
+        NumericUpDown kRate, kDown, hDur, hPause, kLimitVal, kStartDelay, kEndDelay;
+        ComboBox kLimitMode;
         Button kStart, kStop;
 
         MacroListControl list;
@@ -165,52 +166,44 @@ namespace ARKworks
             clickHot.ValueChanged += delegate { RebuildBindings(); };
             Btn(p, "Clear", 254, 31, 60, 26, delegate { Hooks.CaptureMode = 0; clickHot.SetValue(null); RebuildBindings(); Release(); });
 
-            Lbl(p, "Clicks/sec (1-999):", 12, 72);
-            cpsBox = Num(p, 1, 999, 10, 124, 72, 56);
-            cpsBox.ValueChanged += delegate { Clicker.Cps = (int)cpsBox.Value; if (!applyingPreset) presetBox.SelectedIndex = 0; };
-            cpsBox.TextChanged += delegate
-            {
-                int v;
-                if (int.TryParse(cpsBox.Text, out v) && v >= 1 && v <= 999) Clicker.Cps = v;
-            };
+            Lbl(p, "Clicks/sec (1-999):", 12, 68);
+            cpsBox = Num(p, 1, 999, 10, 124, 68, 56);
+            cpsBox.ValueChanged += delegate { ApplyClickerParams(); if (!applyingPreset) presetBox.SelectedIndex = 0; };
+            cpsBox.TextChanged += delegate { ApplyClickerParams(); };
 
-            Lbl(p, "Delay (ms):", 196, 72);
-            delayBox = Num(p, 0, 5000, 0, 262, 72, 58);
-            delayBox.ValueChanged += delegate { Clicker.DelayMs = (int)delayBox.Value; if (!applyingPreset) presetBox.SelectedIndex = 0; };
-            delayBox.TextChanged += delegate
-            {
-                int v;
-                if (int.TryParse(delayBox.Text, out v) && v >= 0 && v <= 5000) Clicker.DelayMs = v;
-            };
-
-            Lbl(p, "Preset:", 12, 106);
+            Lbl(p, "Preset:", 12, 102);
             presetBox = new ComboBox();
             presetBox.DropDownStyle = ComboBoxStyle.DropDownList;
             presetBox.Items.AddRange(new object[] { "Custom", "BedWars (150 CPS)" });
             presetBox.SelectedIndex = 0;
-            presetBox.Location = new Point(124, 106);
+            presetBox.Location = new Point(124, 102);
             presetBox.Size = new Size(196, 24);
             presetBox.SelectedIndexChanged += delegate
             {
                 if (applyingPreset || presetBox.SelectedIndex != 1) return;
                 applyingPreset = true;
-                cpsBox.Value = 150; delayBox.Value = 0;
+                cpsBox.Value = 150;
                 applyingPreset = false;
             };
             p.Controls.Add(presetBox);
 
-            Lbl(p, "Mouse button to click:", 12, 140);
+            Lbl(p, "Mouse button to click:", 12, 136);
             buttonBox = new ComboBox();
             buttonBox.DropDownStyle = ComboBoxStyle.DropDownList;
             buttonBox.Items.AddRange(new object[] { "Left", "Right", "Middle" });
             buttonBox.SelectedIndex = 0;
-            buttonBox.Location = new Point(190, 140);
+            buttonBox.Location = new Point(190, 136);
             buttonBox.Size = new Size(130, 24);
             buttonBox.SelectedIndexChanged += delegate { Clicker.ButtonIndex = buttonBox.SelectedIndex; };
             p.Controls.Add(buttonBox);
 
-            startBtn = Btn(p, "Start", 12, 180, 150, 38, delegate { SetClicking(true); });
-            stopBtn = Btn(p, "Stop", 170, 180, 150, 38, delegate { SetClicking(false); });
+            AddRunRows(p, 172, "Clicks", out cLimitMode, out cLimitVal, out cStartDelay, out cEndDelay);
+            EventHandler applyC = delegate { ApplyClickerParams(); };
+            cLimitVal.ValueChanged += applyC; cStartDelay.ValueChanged += applyC; cEndDelay.ValueChanged += applyC;
+            cLimitMode.SelectedIndexChanged += delegate { UpdateLimitBox(cLimitMode, cLimitVal); ApplyClickerParams(); };
+
+            startBtn = Btn(p, "Start", 12, 250, 150, 38, delegate { SetClicking(true); });
+            stopBtn = Btn(p, "Stop", 170, 250, 150, 38, delegate { Clicker.RequestStop(); RefreshUi(); });
         }
 
         void BuildKeysTab()
@@ -236,36 +229,34 @@ namespace ARKworks
             p.Controls.Add(modeBox);
 
             clickPanel = new Panel();
-            clickPanel.Location = new Point(12, 136);
-            clickPanel.Size = new Size(310, 100);
+            clickPanel.Location = new Point(12, 132);
+            clickPanel.Size = new Size(310, 56);
             p.Controls.Add(clickPanel);
             Lbl(clickPanel, "Presses/sec (1-999):", 0, 0);
             kRate = Num(clickPanel, 1, 999, 10, 210, 0, 90);
-            Lbl(clickPanel, "Delay between presses (ms):", 0, 26);
-            kDelay = Num(clickPanel, 0, 60000, 0, 210, 26, 90);
-            Lbl(clickPanel, "Key down time (ms):", 0, 52);
-            kDown = Num(clickPanel, 0, 60000, 20, 210, 52, 90);
-            Lbl(clickPanel, "Repeat (0 = until stopped):", 0, 78);
-            kRepeat = Num(clickPanel, 0, 999999, 0, 210, 78, 90);
+            Lbl(clickPanel, "Key down time (ms):", 0, 28);
+            kDown = Num(clickPanel, 0, 60000, 20, 210, 28, 90);
 
             holdPanel = new Panel();
-            holdPanel.Location = new Point(12, 136);
-            holdPanel.Size = new Size(310, 100);
+            holdPanel.Location = new Point(12, 132);
+            holdPanel.Size = new Size(310, 56);
             holdPanel.Visible = false;
             p.Controls.Add(holdPanel);
             Lbl(holdPanel, "Hold duration (ms, 0 = until stopped):", 0, 0);
             hDur = Num(holdPanel, 0, 3600000, 1000, 210, 0, 90);
-            Lbl(holdPanel, "Pause between holds (ms):", 0, 26);
-            hPause = Num(holdPanel, 0, 60000, 100, 210, 26, 90);
-            Lbl(holdPanel, "Repeat (0 = until stopped):", 0, 52);
-            hRepeat = Num(holdPanel, 0, 999999, 0, 210, 52, 90);
+            Lbl(holdPanel, "Pause between holds (ms):", 0, 28);
+            hPause = Num(holdPanel, 0, 60000, 100, 210, 28, 90);
+
+            AddRunRows(p, 194, "Presses", out kLimitMode, out kLimitVal, out kStartDelay, out kEndDelay);
 
             EventHandler apply = delegate { ApplyKeyParams(); };
-            kRate.ValueChanged += apply; kDelay.ValueChanged += apply; kDown.ValueChanged += apply; kRepeat.ValueChanged += apply;
-            hDur.ValueChanged += apply; hPause.ValueChanged += apply; hRepeat.ValueChanged += apply;
+            kRate.ValueChanged += apply; kDown.ValueChanged += apply;
+            hDur.ValueChanged += apply; hPause.ValueChanged += apply;
+            kLimitVal.ValueChanged += apply; kStartDelay.ValueChanged += apply; kEndDelay.ValueChanged += apply;
+            kLimitMode.SelectedIndexChanged += delegate { UpdateLimitBox(kLimitMode, kLimitVal); ApplyKeyParams(); };
 
-            kStart = Btn(p, "Start", 12, 246, 150, 38, delegate { StartKeys(); });
-            kStop = Btn(p, "Stop", 170, 246, 150, 38, delegate { KeyEngine.SetActive(false); RefreshUi(); });
+            kStart = Btn(p, "Start", 12, 262, 150, 38, delegate { StartKeys(); });
+            kStop = Btn(p, "Stop", 170, 262, 150, 38, delegate { KeyEngine.RequestStop(); RefreshUi(); });
         }
 
         void BuildMacrosTab()
@@ -356,11 +347,49 @@ namespace ARKworks
             KeyEngine.Vk = keyBox.Value == null ? 0 : keyBox.Value.Vk;
             KeyEngine.Mode = modeBox.SelectedIndex;
             KeyEngine.Cps = (int)kRate.Value;
-            KeyEngine.DelayMs = (int)kDelay.Value;
             KeyEngine.DownMs = (int)kDown.Value;
             KeyEngine.HoldMs = (int)hDur.Value;
             KeyEngine.PauseMs = (int)hPause.Value;
-            KeyEngine.Repeat = modeBox.SelectedIndex == 0 ? (int)kRepeat.Value : (int)hRepeat.Value;
+            KeyEngine.LimitMode = kLimitMode.SelectedIndex;
+            KeyEngine.LimitValue = (long)kLimitVal.Value;
+            KeyEngine.StartDelayMs = (int)kStartDelay.Value;
+            KeyEngine.EndDelayMs = (int)kEndDelay.Value;
+        }
+
+        void ApplyClickerParams()
+        {
+            int c;
+            if (!int.TryParse(cpsBox.Text, out c) || c < 1 || c > 999) c = (int)cpsBox.Value;
+            Clicker.Cps = c;
+            Clicker.LimitMode = cLimitMode.SelectedIndex;
+            Clicker.LimitValue = (long)cLimitVal.Value;
+            Clicker.StartDelayMs = (int)cStartDelay.Value;
+            Clicker.EndDelayMs = (int)cEndDelay.Value;
+        }
+
+        void AddRunRows(Control p, int y, string countWord, out ComboBox mode, out NumericUpDown val, out NumericUpDown start, out NumericUpDown end)
+        {
+            Lbl(p, "Stop after:", 12, y);
+            mode = new ComboBox();
+            mode.DropDownStyle = ComboBoxStyle.DropDownList;
+            mode.Items.AddRange(new object[] { "Never", countWord, "Seconds" });
+            mode.SelectedIndex = 0;
+            mode.Location = new Point(124, y);
+            mode.Size = new Size(100, 24);
+            p.Controls.Add(mode);
+            val = Num(p, 1, 9999999, 100, 232, y, 88);
+            val.Enabled = false;
+
+            Lbl(p, "Start delay (ms):", 12, y + 32);
+            start = Num(p, 0, 99999, 0, 118, y + 32, 58);
+            Lbl(p, "End delay (ms):", 184, y + 32);
+            end = Num(p, 0, 99999, 0, 272, y + 32, 50);
+        }
+
+        static void UpdateLimitBox(ComboBox mode, NumericUpDown val)
+        {
+            val.Enabled = mode.SelectedIndex != 0;
+            val.Maximum = mode.SelectedIndex == 2 ? 86400 : 9999999;
         }
 
         void StartKeys()
@@ -388,10 +417,14 @@ namespace ARKworks
 
         void HandleHotkey(string id)
         {
-            if (id == "clicker") SetClicking(!Clicker.Active);
+            if (id == "clicker")
+            {
+                if (Clicker.Active) { Clicker.RequestStop(); RefreshUi(); }
+                else SetClicking(true);
+            }
             else if (id == "keys")
             {
-                if (KeyEngine.Active) { KeyEngine.SetActive(false); RefreshUi(); }
+                if (KeyEngine.Active) { KeyEngine.RequestStop(); RefreshUi(); }
                 else StartKeys();
             }
             else if (id.StartsWith("macro:"))
@@ -404,7 +437,7 @@ namespace ARKworks
         void SetClicking(bool on)
         {
             if (on && !Hooks.MasterOn) return;
-            if (on) emergency = false;
+            if (on) { emergency = false; ApplyClickerParams(); }
             Clicker.SetActive(on);
             RefreshUi();
         }
@@ -604,9 +637,9 @@ namespace ARKworks
 
             List<string> parts = new List<string>();
             if (Clicker.Active)
-                parts.Add(Clicker.OverWindow ? "Clicker paused" : "Clicker " + Clicker.EffectiveCps.ToString("0.#") + "/s");
+                parts.Add(PhaseText("Clicker", Clicker.Phase, Clicker.Remaining, Clicker.OverWindow ? "paused" : Clicker.Cps + "/s"));
             if (KeyEngine.Active)
-                parts.Add(KeyEngine.Paused ? "Keys paused" : (KeyEngine.Mode == 0 ? "Keys " + KeyEngine.EffectiveCps.ToString("0.#") + "/s" : "Keys holding"));
+                parts.Add(PhaseText("Keys", KeyEngine.Phase, KeyEngine.Remaining, KeyEngine.Paused ? "paused" : (KeyEngine.Mode == 0 ? KeyEngine.Cps + "/s" : "holding")));
             if (MacroPlayer.Running)
             {
                 string nm = "Macro";
@@ -625,12 +658,23 @@ namespace ARKworks
             }
         }
 
+        static string PhaseText(string name, int phase, double remaining, string running)
+        {
+            if (phase == 1) return name + " starts in " + remaining.ToString("0.0") + "s";
+            if (phase == 2) return name + " stops in " + remaining.ToString("0.0") + "s";
+            return name + " " + running;
+        }
+
         void LoadAll()
         {
             Dictionary<string, string> d = Store.LoadSettings();
             int v;
             v = Store.GetInt(d, "cps", 10); if (v >= 1 && v <= 999) cpsBox.Value = v;
-            v = Store.GetInt(d, "delay", 0); if (v >= 0 && v <= 5000) delayBox.Value = v;
+            v = Store.GetInt(d, "climode", 0); if (v >= 0 && v <= 2) cLimitMode.SelectedIndex = v;
+            UpdateLimitBox(cLimitMode, cLimitVal);
+            SetNum(cLimitVal, Store.GetInt(d, "clival", 100));
+            SetNum(cStartDelay, Store.GetInt(d, "cstart", 0));
+            SetNum(cEndDelay, Store.GetInt(d, "cend", 0));
             v = Store.GetInt(d, "button", 0); if (v >= 0 && v <= 2) buttonBox.SelectedIndex = v;
             string s;
             if (d.TryGetValue("clickhot", out s)) clickHot.SetValue(Hotkey.Parse(s));
@@ -638,15 +682,18 @@ namespace ARKworks
             if (d.TryGetValue("keykey", out s)) { Hotkey k = Hotkey.Parse(s); if (k != null && k.Mouse == 0) keyBox.SetValue(k); }
             v = Store.GetInt(d, "kmode", 0); if (v == 0 || v == 1) modeBox.SelectedIndex = v;
             SetNum(kRate, Store.GetInt(d, "krate", 10));
-            SetNum(kDelay, Store.GetInt(d, "kdelay", 0));
             SetNum(kDown, Store.GetInt(d, "kdown", 20));
-            SetNum(kRepeat, Store.GetInt(d, "krepeat", 0));
             SetNum(hDur, Store.GetInt(d, "hdur", 1000));
             SetNum(hPause, Store.GetInt(d, "hpause", 100));
-            SetNum(hRepeat, Store.GetInt(d, "hrepeat", 0));
+            v = Store.GetInt(d, "klimode", 0); if (v >= 0 && v <= 2) kLimitMode.SelectedIndex = v;
+            UpdateLimitBox(kLimitMode, kLimitVal);
+            SetNum(kLimitVal, Store.GetInt(d, "klival", 100));
+            SetNum(kStartDelay, Store.GetInt(d, "kstart", 0));
+            SetNum(kEndDelay, Store.GetInt(d, "kend", 0));
             presetBox.SelectedIndex = 0;
             UpdateKeyModePanels();
             ApplyKeyParams();
+            ApplyClickerParams();
             macros = Store.LoadMacros();
         }
 
@@ -659,19 +706,23 @@ namespace ARKworks
         {
             Dictionary<string, string> d = new Dictionary<string, string>();
             d["cps"] = ((int)cpsBox.Value).ToString();
-            d["delay"] = ((int)delayBox.Value).ToString();
+            d["climode"] = cLimitMode.SelectedIndex.ToString();
+            d["clival"] = ((int)cLimitVal.Value).ToString();
+            d["cstart"] = ((int)cStartDelay.Value).ToString();
+            d["cend"] = ((int)cEndDelay.Value).ToString();
             d["button"] = buttonBox.SelectedIndex.ToString();
             if (clickHot.Value != null) d["clickhot"] = clickHot.Value.Serialize();
             if (keysHot.Value != null) d["keyshot"] = keysHot.Value.Serialize();
             if (keyBox.Value != null) d["keykey"] = keyBox.Value.Serialize();
             d["kmode"] = modeBox.SelectedIndex.ToString();
             d["krate"] = ((int)kRate.Value).ToString();
-            d["kdelay"] = ((int)kDelay.Value).ToString();
             d["kdown"] = ((int)kDown.Value).ToString();
-            d["krepeat"] = ((int)kRepeat.Value).ToString();
             d["hdur"] = ((int)hDur.Value).ToString();
             d["hpause"] = ((int)hPause.Value).ToString();
-            d["hrepeat"] = ((int)hRepeat.Value).ToString();
+            d["klimode"] = kLimitMode.SelectedIndex.ToString();
+            d["klival"] = ((int)kLimitVal.Value).ToString();
+            d["kstart"] = ((int)kStartDelay.Value).ToString();
+            d["kend"] = ((int)kEndDelay.Value).ToString();
             Store.SaveSettings(d);
         }
 
